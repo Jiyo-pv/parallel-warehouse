@@ -160,7 +160,7 @@ git checkout -b m1   # replace m1 with your number: m1, m2, m3, m4, m5, or m6
 
 ### 2. Rule When Using Antigravity
 Tell Antigravity at the start of your prompt:
-> *"I am **Member X** from `team_work_split.md`. Only edit my assigned files and do not modify other members' files."*
+> *"Read `TEAM_PLAN.md`. I am **Member X**. Build all of my assigned tasks and deliverables, follow the cross-platform Windows + Linux rules and protocol spec, and only edit my assigned files."*
 
 This guarantees zero merge conflicts across the team.
 
@@ -249,3 +249,19 @@ END
 - **TCP Worker (port `50551`, newline-delimited JSON):**
   - Coordinator sends subset of tasks/robots to worker `k`: `{"cmd": "PLAN", "batch": "<same GRID..GO text>"}`
   - Worker feeds it to its local `engine_omp` binary and returns: `{"ok": true, "stdout": "<TIMING..END text>"}`
+
+---
+
+## Starter Interfaces (So Anyone Can Start Anytime)
+
+If a member starts before another member has pushed their file, code against these exact names/signatures:
+
+- **M1 (`engine/kernels.hpp`) ↔ M2 (`engine/engine.cpp`):**
+  - `kernels.hpp` defines `Input`, `PlanPath`, `run_k1_bfs(...)`, `run_k3_auction(...)`, `run_k4_astar(...)`, and `resolve_conflicts(...)`.
+  - If `kernels.hpp` doesn't exist yet when M2 starts, M2 can create a 10-line stub `kernels.hpp` (or finish `engine_client.py` + `cluster.py` first).
+- **M3 (`app/warehouse.py`) ↔ M4 (`app/main.py`) & M5 (`app/db.py`):**
+  - `Warehouse(n_shelves, n_robots, carry_cap, shelf_cap)` exposes:
+    - `.layout` (`{"W", "H", "grid", "docks"}`), `.products`, `.shelves`, `.robots`, `.requests`, `.pending`, `.tick`, `.last_timing`
+    - `.submit_request(pid, qty)`, `.plan(engine, cfg)`, `.step()`, `.busy_count()`
+  - `Robot` exposes: `.id`, `.x`, `.y`, `.px`, `.py`, `.trip`, `.carrying`, `.k`, `.pickT`, `.dropT`, `.cpu_rank`, `.cpu_thread`
+- **M6 (`CMakeLists.txt`):** If M1/M2 haven't pushed `engine.cpp` yet, M6 can test `CMakeLists.txt` with a 3-line `int main() { return 0; }` placeholder and delete it once M1/M2 push.
