@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+engine/build/
+engine/*.exe
+dist/
+build_pyinstaller/
+*.db
