@@ -7,23 +7,23 @@ A clear task breakdown for rebuilding the **Parallel Warehouse Management & Mult
 ## Ground Rules for Everyone (Cross-Platform)
 
 - **Python:** Use `pathlib.Path` or `os.path.join()` everywhere—never hardcode `\` or `.exe`.
-- **C++:** Use standard C++17 (`<chrono>`, `<vector>`, `<queue>`) and **CMake**—never `<windows.h>`.
+- **C:** Use standard C11 (`<stdlib.h>`, `<stdint.h>`, `<time.h>` / `omp_get_wtime()`) and **CMake**—never `<windows.h>`.
 - **OS Checks:** Wrap Windows-only code (like `ctypes.windll` DPI scaling or `smpd.exe`) in `if sys.platform == "win32":`.
-- **Shared Contract First:** Before coding, agree on the exact text/JSON protocol between Python and the C++ engine (`stdin` / `stdout` format) so all 6 members can work in parallel without blocking each other.
+- **Shared Contract First:** Before coding, agree on the exact text/JSON protocol between Python and the C engine (`stdin` / `stdout` format) so all 6 members can work in parallel without blocking each other.
 
 ---
 
-## Member 1 — C++ Pathfinding & OpenMP Kernels
+## Member 1 — C Pathfinding & OpenMP Kernels
 **Focus:** Core parallel planning algorithms on a single machine.
 
 - **Responsibilities:**
   - Implement the grid representation, shelf access cells, and drop zones.
-  - **Kernel 1 (Distance Fields):** BFS from each task's shelf-access cell using `#pragma omp parallel for`.
+  - **Kernel 1 (Distance Fields):** BFS from each task's shelf-access cell using `#pragma omp parallel for` (using fixed/dynamic C arrays and a simple ring-buffer queue).
   - **Kernel 2 / 3 (Robot-Task Assignment):** Integer auction / optimal matching using OpenMP.
   - **Kernel 4 (Pathfinding):** Static A* for pick → drop → home legs + space-time A* conflict resolution.
-  - Record per-kernel timing (`k1_ms`, `k3_ms`, `k4_ms`, `total_ms`) and which OpenMP thread (`omp_get_thread_num()`) planned each robot.
+  - Record per-kernel timing (`k1_ms`, `k3_ms`, `k4_ms`, `total_ms`) using `omp_get_wtime()` and which OpenMP thread (`omp_get_thread_num()`) planned each robot.
 - **Deliverables:**
-  - `engine/kernels.hpp` (BFS, Auction, A* + OpenMP kernels).
+  - `engine/kernels.h` and `engine/kernels.c` (BFS, Auction, A* + OpenMP kernels).
   - Unit benchmarks comparing 1 thread vs 2/4/8 threads.
 
 ---
@@ -33,7 +33,7 @@ A clear task breakdown for rebuilding the **Parallel Warehouse Management & Mult
 
 - **Responsibilities:**
   - **Same-OS MPI (optional/local):** Support `#ifdef USE_MPI` for local multi-rank testing or all-Windows / all-Linux MPI clusters.
-  - **Cross-OS Mixed Cluster (Windows + Linux together):** Because Windows MS-MPI and Linux OpenMPI cannot talk directly to each other, build a lightweight **TCP worker daemon** (`worker_server.py` or C++ socket server) that runs on every participating Windows or Linux laptop.
+  - **Cross-OS Mixed Cluster (Windows + Linux together):** Because Windows MS-MPI and Linux OpenMPI cannot talk directly to each other, build a lightweight **TCP worker daemon** (`worker_server.py` or C socket server) that runs on every participating Windows or Linux laptop.
     - The coordinator (Main App) discovers Windows & Linux laptops on LAN via UDP broadcast (`cluster.py`).
     - Each laptop runs its local compiled `engine_omp` (using all its CPU cores via OpenMP) and accepts path-planning/BFS batches over TCP from the coordinator.
     - This lets a Windows laptop and a Linux laptop work **together in the exact same simulation** with zero MPI compatibility issues.
@@ -90,8 +90,8 @@ A clear task breakdown for rebuilding the **Parallel Warehouse Management & Mult
 - **Responsibilities:**
   - Write `engine/CMakeLists.txt` to detect OpenMP and MPI on both MSVC/MinGW (Windows) and GCC/Clang (Linux).
   - Write build scripts: `scripts/build.ps1` (Windows) and `scripts/build.sh` (Linux).
-  - Write `requirements.txt` (`pygame-ce`, `psutil`) and a clear `README.md` with Linux (`apt install openmpi-bin libopenmpi-dev cmake g++`) and Windows setup steps.
-  - Set up GitHub Actions (`.github/workflows/ci.yml`) to build C++ engines and run `tests/test_sim.py` on both `ubuntu-latest` and `windows-latest` on every push.
+  - Write `requirements.txt` (`pygame-ce`, `psutil`) and a clear `README.md` with Linux (`apt install openmpi-bin libopenmpi-dev cmake gcc`) and Windows setup steps.
+  - Set up GitHub Actions (`.github/workflows/ci.yml`) to build C engines and run `tests/test_sim.py` on both `ubuntu-latest` and `windows-latest` on every push.
   - Package releases: `PyInstaller` bundle for Windows (`dist/WarehouseSim-win64.zip`) and a portable launch script / AppImage for Linux.
 - **Deliverables:**
   - `engine/CMakeLists.txt`, `scripts/build.ps1`, `scripts/build.sh`, `scripts/package.ps1`
@@ -104,8 +104,8 @@ A clear task breakdown for rebuilding the **Parallel Warehouse Management & Mult
 | Time | Goal | Who |
 | :--- | :--- | :--- |
 | **Hour 1** | Create repo, folder structure, `CMakeLists.txt`, and lock the protocol spec | **M6 leads**, all sync |
-| **Hours 2–4** | Build core pieces independently:<br>• **M1:** Serial + OpenMP BFS/Auction/A* (`engine.cpp`)<br>• **M2:** `engine_client.py` + `PyEngine` fallback + UDP/TCP worker<br>• **M3:** `warehouse.py` + `tests/test_sim.py`<br>• **M4:** Setup + 2D Pygame UI (`main.py`)<br>• **M5:** `db.py` + `bench/run_bench.py`<br>• **M6:** `build.ps1` / `build.sh` + GitHub Actions CI | **All 6 in parallel** |
-| **Hours 5–6** | **First Integration:** Connect `M4` UI + `M3` Warehouse + `M1` C++ engine + `M5` DB; run `test_sim.py` | All 6 |
+| **Hours 2–4** | Build core pieces independently:<br>• **M1:** Serial + OpenMP BFS/Auction/A* (`kernels.c`)<br>• **M2:** `engine_client.py` + `PyEngine` fallback + UDP/TCP worker (`engine.c`)<br>• **M3:** `warehouse.py` + `tests/test_sim.py`<br>• **M4:** Setup + 2D Pygame UI (`main.py`)<br>• **M5:** `db.py` + `bench/run_bench.py`<br>• **M6:** `build.ps1` / `build.sh` + GitHub Actions CI | **All 6 in parallel** |
+| **Hours 5–6** | **First Integration:** Connect `M4` UI + `M3` Warehouse + `M1` C engine + `M5` DB; run `test_sim.py` | All 6 |
 | **Hours 7–8** | **Polish & Cluster:** Add `M2` multi-PC Windows+Linux cluster, `M4` bottom CPU/robot benchmark bar & 3D view, `M5` speedup charts | All 6 |
 | **Hours 9–10** | **Final Test & Package:** Test Windows ↔ Linux LAN demo, run `bench/run_bench.py`, build release zip/script, record 30s backup video | **M3, M5, M6** + demo rehearsal |
 
@@ -123,8 +123,9 @@ parallel-warehouse/
 │   └── db.py              # Member 5 (SQLite persistence)
 ├── engine/
 │   ├── CMakeLists.txt     # Member 6 (Cross-platform CMake)
-│   ├── kernels.hpp        # Member 1 (Kernels + OpenMP)
-│   └── engine.cpp         # Member 2 (main + stdin/stdout + MPI)
+│   ├── kernels.h          # Member 1 (Kernel declarations & structs)
+│   ├── kernels.c          # Member 1 (Kernels + OpenMP)
+│   └── engine.c           # Member 2 (main + stdin/stdout + MPI)
 ├── bench/
 │   └── run_bench.py       # Member 5 (Speedup sweeps + CSV/charts)
 ├── tests/
@@ -198,9 +199,9 @@ git pull origin main
 
 ## Shared Engine & Cluster Protocol Spec (Ready-to-Code)
 
-All members code against this exact contract so Python, C++, and LAN workers plug together without blockers.
+All members code against this exact contract so Python, C, and LAN workers plug together without blockers.
 
-### 1. C++ Engine Startup (`stdout`)
+### 1. C Engine Startup (`stdout`)
 On launch, Rank 0 prints one line and flushes `stdout`:
 ```text
 READY <ranks> <threads>
@@ -256,12 +257,12 @@ END
 
 If a member starts before another member has pushed their file, code against these exact names/signatures:
 
-- **M1 (`engine/kernels.hpp`) ↔ M2 (`engine/engine.cpp`):**
-  - `kernels.hpp` defines `Input`, `PlanPath`, `run_k1_bfs(...)`, `run_k3_auction(...)`, `run_k4_astar(...)`, and `resolve_conflicts(...)`.
-  - If `kernels.hpp` doesn't exist yet when M2 starts, M2 can create a 10-line stub `kernels.hpp` (or finish `engine_client.py` + `cluster.py` first).
+- **M1 (`engine/kernels.h`, `engine/kernels.c`) ↔ M2 (`engine/engine.c`):**
+  - `kernels.h` defines `Input`, `PlanPath`, `run_k1_bfs(...)`, `run_k3_auction(...)`, `run_k4_astar(...)`, and `resolve_conflicts(...)`.
+  - If `kernels.h` / `kernels.c` don't exist yet when M2 starts, M2 can create a 10-line stub `kernels.h` (or finish `engine_client.py` + `cluster.py` first).
 - **M3 (`app/warehouse.py`) ↔ M4 (`app/main.py`) & M5 (`app/db.py`):**
   - `Warehouse(n_shelves, n_robots, carry_cap, shelf_cap)` exposes:
     - `.layout` (`{"W", "H", "grid", "docks"}`), `.products`, `.shelves`, `.robots`, `.requests`, `.pending`, `.tick`, `.last_timing`
     - `.submit_request(pid, qty)`, `.plan(engine, cfg)`, `.step()`, `.busy_count()`
   - `Robot` exposes: `.id`, `.x`, `.y`, `.px`, `.py`, `.trip`, `.carrying`, `.k`, `.pickT`, `.dropT`, `.cpu_rank`, `.cpu_thread`
-- **M6 (`CMakeLists.txt`):** If M1/M2 haven't pushed `engine.cpp` yet, M6 can test `CMakeLists.txt` with a 3-line `int main() { return 0; }` placeholder and delete it once M1/M2 push.
+- **M6 (`CMakeLists.txt`):** If M1/M2 haven't pushed `engine.c` yet, M6 can test `CMakeLists.txt` with a 3-line `int main(void) { return 0; }` placeholder and delete it once M1/M2 push.
