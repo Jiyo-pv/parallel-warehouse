@@ -64,7 +64,7 @@ static void skip_rest_of_line(FILE *fp) {
 static int read_batch(FILE *fp, Input *in) {
     char tok[64];
     memset(in, 0, sizeof(*in));
-    in->pick_ticks = 1;
+    in->pick_ticks = 2;
     in->drop_ticks = 1;
     in->omp_threads = get_num_threads();
     in->omp_schedule = OMP_SCHED_STATIC;

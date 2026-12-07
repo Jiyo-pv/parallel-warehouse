@@ -584,14 +584,15 @@ class Warehouse:
         """Build a structured planning batch dictionary for the current tick."""
         cfg = cfg or {}
         pick_ticks = max(0, int(cfg.get("pick_ticks", 2)))
-        drop_ticks = max(0, int(cfg.get("drop_ticks", 2)))
+        drop_ticks = max(0, int(cfg.get("drop_ticks", 1)))
         omp_threads = max(1, int(cfg.get("omp_threads", 1)))
         omp_schedule = _normalize_omp_schedule(cfg.get("omp_schedule", 0))
 
+        only_robot_id = cfg.get("only_robot_id")
         idle = [
             (r.id, r.x, r.y, r.home_x, r.home_y)
             for r in self.robots
-            if r.trip is None
+            if r.trip is None and (only_robot_id is None or r.id == int(only_robot_id))
         ]
         busy = [
             (r.id, r.trip.path[r.k:])
@@ -730,10 +731,41 @@ class Warehouse:
         """Run the planning engine and commit valid, collision-free robot trips."""
         cfg = cfg or {}
         pick_ticks = max(0, int(cfg.get("pick_ticks", 2)))
-        drop_ticks = max(0, int(cfg.get("drop_ticks", 2)))
+        drop_ticks = max(0, int(cfg.get("drop_ticks", 1)))
         omp_threads = max(1, int(cfg.get("omp_threads", 1)))
 
-        idle_robots = [r for r in self.robots if r.trip is None]
+        # Allow dropped-and-returning robots to take new pending tasks immediately
+        # without walking all the way back home first.
+        only_robot_id = cfg.get("only_robot_id")
+        saved_returning: dict[int, tuple[Trip, int, int, int]] = {}
+        idle_at_home = [r for r in self.robots if r.trip is None]
+        if only_robot_id is not None:
+            for r in self.robots:
+                if r.id == int(only_robot_id) and r.trip is not None and r.trip.dropped and r.carrying == 0:
+                    saved_returning[r.id] = (r.trip, r.k, r.pickT, r.dropT)
+                    r.trip = None
+                    r.k = 0
+                    r.pickT = -1
+                    r.dropT = -1
+                    break
+        else:
+            needed = max(0, len(self.pending) - len(idle_at_home))
+            if needed > 0:
+                for r in self.robots:
+                    if needed <= 0:
+                        break
+                    if r.trip is not None and r.trip.dropped and r.carrying == 0:
+                        saved_returning[r.id] = (r.trip, r.k, r.pickT, r.dropT)
+                        r.trip = None
+                        r.k = 0
+                        r.pickT = -1
+                        r.dropT = -1
+                        needed -= 1
+
+        idle_robots = [
+            r for r in self.robots
+            if r.trip is None and (only_robot_id is None or r.id == int(only_robot_id))
+        ]
         if not idle_robots or not self.pending:
             self.last_timing = {
                 "k1": 0.0,
@@ -788,7 +820,7 @@ class Warehouse:
                 continue
             robot = robots_by_id.get(robot_id)
             trip = pending_by_id.get(task_id)
-            if robot is None or trip is None or robot.trip is not None:
+            if robot is None or trip is None or robot.trip is not None or (only_robot_id is not None and robot.id != int(only_robot_id)):
                 continue
 
             path = [(int(p[0]), int(p[1])) for p in raw_path]
@@ -824,6 +856,44 @@ class Warehouse:
 
         final_accepted = accepted
 
+        # Restore any returning robot that was not reassigned, and ensure
+        # newly accepted paths do not conflict with restored return paths.
+        if saved_returning:
+            reassigned_ids = {item[0].id for item in final_accepted}
+            restored_paths: list[list[tuple[int, int]]] = []
+            for rid, (old_trip, old_k, old_pt, old_dt) in saved_returning.items():
+                rb = robots_by_id[rid]
+                if rid in reassigned_ids:
+                    old_trip.completed = True
+                    old_trip.status = "COMPLETED"
+                else:
+                    rb.trip = old_trip
+                    rb.k = old_k
+                    rb.pickT = old_pt
+                    rb.dropT = old_dt
+                    restored_paths.append(list(old_trip.path[old_k:]))
+            if restored_paths:
+                final_accepted = [
+                    item
+                    for item in final_accepted
+                    if not self._path_conflicts(item[4], restored_paths, set())
+                ]
+                still_reassigned = {item[0].id for item in final_accepted}
+                for rid, (old_trip, old_k, old_pt, old_dt) in saved_returning.items():
+                    if rid in reassigned_ids and rid not in still_reassigned:
+                        rb = robots_by_id[rid]
+                        rb.trip = old_trip
+                        rb.k = old_k
+                        rb.pickT = old_pt
+                        rb.dropT = old_dt
+
+        accepted_robot_ids = {robot.id for robot, _, _, _, _ in final_accepted}
+        core_load: dict[tuple[int, int], int] = {}
+        for r in self.robots:
+            if r.trip is not None and r.id not in accepted_robot_ids:
+                key = (r.cpu_rank, r.cpu_thread)
+                core_load[key] = core_load.get(key, 0) + 1
+
         accepted_task_ids: set[int] = set()
         for robot, trip, pick_t, drop_t, path in final_accepted:
             trip.robot_id = robot.id
@@ -839,8 +909,25 @@ class Warehouse:
             robot.pickT = pick_t
             robot.dropT = drop_t
             worker_info = workers.get(robot.id, workers.get(str(robot.id), (0, 0)))
-            robot.cpu_rank = int(worker_info[0])
-            robot.cpu_thread = int(worker_info[1])
+            rank = int(worker_info[0])
+            thread = int(worker_info[1])
+            if omp_threads > 1:
+                if thread < 0 or thread >= omp_threads or core_load.get((rank, thread), 0) > 0:
+                    free_c = next(
+                        (c for c in range(omp_threads) if core_load.get((rank, c), 0) == 0),
+                        None,
+                    )
+                    if free_c is not None:
+                        thread = free_c
+                    else:
+                        thread = min(
+                            range(omp_threads),
+                            key=lambda c: core_load.get((rank, c), 0),
+                        )
+                workers[robot.id] = (rank, thread)
+            core_load[(rank, thread)] = core_load.get((rank, thread), 0) + 1
+            robot.cpu_rank = rank
+            robot.cpu_thread = thread
 
             req = req_by_id.get(trip.request_id)
             if req is not None and req.status == "PENDING":

@@ -26,7 +26,7 @@ def parse_batch(batch_text: str) -> dict[str, Any]:
         "idle": [],
         "busy": [],
         "tasks": [],
-        "pick_ticks": 1,
+        "pick_ticks": 2,
         "drop_ticks": 1,
         "omp_threads": 1,
         "omp_schedule": "static",
@@ -456,6 +456,10 @@ class EngineClient:
             if mpirun:
                 cmd = [mpirun, "-n", str(self.ranks), str(self.binary)]
 
+        import os
+        env = os.environ.copy()
+        env.setdefault("OMP_PROC_BIND", "true")
+        env.setdefault("OMP_PLACES", "cores")
         self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -463,6 +467,7 @@ class EngineClient:
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
+            env=env,
         )
         assert self._proc.stdout is not None
         ready = self._proc.stdout.readline().strip()
@@ -554,9 +559,18 @@ class EngineClient:
     def plan(self, batch: str | dict[str, Any]) -> dict[str, Any]:
         batch_text = batch if isinstance(batch, str) else format_batch(batch)
         if self.backend_name == "cluster":
-            return self._plan_cluster(batch_text)
+            try:
+                return self._plan_cluster(batch_text)
+            except Exception:
+                return self._py.plan(batch_text)
         if self.binary is not None:
-            return self._plan_local_c(batch_text)
+            try:
+                return self._plan_local_c(batch_text)
+            except Exception:
+                self.close()
+                self.binary = None
+                self.backend_name = "py"
+                return self._py.plan(batch_text)
         return self._py.plan(batch_text)
 
     def close(self) -> None:

@@ -1,2 +1,8 @@
 execution_mode,mpi_ranks,omp_threads,processing_units,warehouse_size,shelf_count,robot_count,trials,avg_total_execution_time_s,avg_k1_ms,avg_k3_ms,avg_k4_ms,avg_total_ms,speedup,efficiency_pct,kernel_speedup,kernel_efficiency_pct,status,notes
-PyEngine,1,1,1,144,24,4,2,0.202776,1.291972,0.011491,0.183783,1.534936,,,,,COMPLETED,loaded from SQLite
+Serial,1,1,1,216,24,8,3,0.036276,0.013333,0.000000,0.322988,0.349142,1.000000,100.000000,1.000000,100.000000,COMPLETED,binary=engine_serial.exe
+OpenMP,1,1,1,216,24,8,3,0.057055,0.068473,0.000000,0.320669,0.402475,0.635817,63.581669,0.867487,86.748657,COMPLETED,binary=engine_omp.exe
+OpenMP,1,2,2,216,24,8,3,0.053881,0.137592,0.000000,0.334136,0.484548,0.673267,33.663361,0.720550,36.027517,COMPLETED,binary=engine_omp.exe
+OpenMP,1,4,4,216,24,8,3,0.058169,0.160914,0.000000,0.377347,0.551081,0.623640,15.591009,0.633557,15.838930,COMPLETED,binary=engine_omp.exe
+OpenMP,1,8,8,216,24,8,3,0.056001,0.199376,0.043478,0.283880,0.526734,0.647774,8.097179,0.662843,8.285536,COMPLETED,binary=engine_omp.exe
+MPI+OpenMP,2,4,8,216,24,8,3,0.147774,0.191059,0.040647,0.365819,0.610858,0.245485,3.068563,0.571559,7.144487,COMPLETED,binary=engine_mpi.exe
+MPI+OpenMP,2,8,16,216,24,8,3,0.147984,0.135920,0.108606,0.292843,0.537369,0.245136,1.532099,0.649724,4.060775,COMPLETED,binary=engine_mpi.exe

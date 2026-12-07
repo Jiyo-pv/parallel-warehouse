@@ -22,14 +22,20 @@ def find_engine_binary(name: str = "engine_omp") -> Path | None:
     """Resolve a compiled C engine binary cross-platform using pathlib."""
     exe_name = f"{name}.exe" if sys.platform == "win32" else name
     repo_root = Path(__file__).resolve().parent.parent
-    candidates = [
-        repo_root / "engine" / "build" / exe_name,
-        repo_root / "engine" / "build" / "Release" / exe_name,
-        repo_root / "engine" / "build" / "Debug" / exe_name,
-        repo_root / "build" / exe_name,
-        repo_root / "build" / "Release" / exe_name,
-        repo_root / "engine" / exe_name,
-    ]
+    roots = [repo_root]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        roots.insert(0, Path(meipass))
+    candidates: list[Path] = []
+    for root in roots:
+        candidates.extend([
+            root / "engine" / "build" / exe_name,
+            root / "engine" / "build" / "Release" / exe_name,
+            root / "engine" / "build" / "Debug" / exe_name,
+            root / "build" / exe_name,
+            root / "build" / "Release" / exe_name,
+            root / "engine" / exe_name,
+        ])
     for path in candidates:
         if path.is_file():
             return path
@@ -200,44 +206,96 @@ def run_worker(
         srv.close()
 
 
+def _local_ipv4_addrs() -> list[str]:
+    """Return non-loopback local IPv4 addresses for multi-interface LAN broadcast."""
+    ips: list[str] = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127.") and ip not in ips:
+                ips.append(ip)
+    except OSError:
+        pass
+    return ips
+
+
 def discover_workers(
     timeout: float = 1.0,
     discovery_port: int = DISCOVERY_PORT,
     broadcast_addr: str = "255.255.255.255",
 ) -> list[dict[str, Any]]:
-    """Broadcast UDP DISCOVER and collect worker replies within timeout."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    sock.settimeout(0.2)
-
+    """Broadcast UDP DISCOVER across all local IPv4 interfaces and collect worker replies."""
     payload = json.dumps({"type": "DISCOVER"}).encode("utf-8")
     workers: dict[tuple[str, int], dict[str, Any]] = {}
-    deadline = time.monotonic() + timeout
+    sockets: list[socket.socket] = []
 
+    def _make_bcast_sock(bind_ip: str = "") -> socket.socket | None:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            s.settimeout(0.15)
+            if bind_ip:
+                s.bind((bind_ip, 0))
+            return s
+        except OSError:
+            return None
+
+    # Default unbound socket + one bound per local IPv4 interface
+    default_sock = _make_bcast_sock()
+    if default_sock is not None:
+        try:
+            default_sock.sendto(payload, (broadcast_addr, discovery_port))
+            sockets.append(default_sock)
+        except OSError:
+            default_sock.close()
+
+    for ip in _local_ipv4_addrs():
+        s = _make_bcast_sock(ip)
+        if s is not None:
+            sent = False
+            subnet_bcast = ".".join(ip.split(".")[:3]) + ".255"
+            for target in (broadcast_addr, subnet_bcast):
+                try:
+                    s.sendto(payload, (target, discovery_port))
+                    sent = True
+                except OSError:
+                    pass
+            if sent:
+                sockets.append(s)
+            else:
+                s.close()
+
+    deadline = time.monotonic() + timeout
     try:
-        sock.sendto(payload, (broadcast_addr, discovery_port))
-        while time.monotonic() < deadline:
-            try:
-                data, addr = sock.recvfrom(4096)
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            try:
-                info = json.loads(data.decode("utf-8", errors="replace"))
-            except json.JSONDecodeError:
-                continue
-            port = int(info.get("port", WORKER_PORT))
-            key = (addr[0], port)
-            workers[key] = {
-                "ip": addr[0],
-                "port": port,
-                "host": info.get("host", addr[0]),
-                "os": info.get("os", "unknown"),
-                "cores": int(info.get("cores", 1)),
-            }
+        while time.monotonic() < deadline and sockets:
+            for sock in list(sockets):
+                try:
+                    data, addr = sock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    continue
+                try:
+                    info = json.loads(data.decode("utf-8", errors="replace"))
+                except json.JSONDecodeError:
+                    continue
+                port = int(info.get("port", WORKER_PORT))
+                host_name = str(info.get("host") or addr[0])
+                key = (host_name.lower(), port)
+                entry = {
+                    "ip": addr[0],
+                    "port": port,
+                    "host": host_name,
+                    "os": info.get("os", "unknown"),
+                    "cores": int(info.get("cores", 1)),
+                }
+                if key not in workers:
+                    workers[key] = entry
+                elif addr[0].startswith(("192.168.", "10.")) and not workers[key]["ip"].startswith(("192.168.", "10.")):
+                    workers[key] = entry
     finally:
-        sock.close()
+        for sock in sockets:
+            sock.close()
 
     return list(workers.values())
 

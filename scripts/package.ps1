@@ -38,6 +38,18 @@ if ($IsWindows -or $env:OS -eq "Windows_NT") {
     }
     Copy-Item -Path (Join-Path $BuiltDir "*.exe") -Destination $EngineBinDir -ErrorAction SilentlyContinue
 
+    # Bundle MinGW OpenMP runtime DLLs next to engine_omp.exe so shared zips work on any PC
+    $gccCmd = Get-Command gcc -ErrorAction SilentlyContinue
+    if ($gccCmd) {
+        $gccBinDir = Split-Path -Parent $gccCmd.Source
+        foreach ($dll in @("libgomp-1.dll", "libwinpthread-1.dll", "libgcc_s_seh-1.dll", "libdl.dll")) {
+            $dllPath = Join-Path $gccBinDir $dll
+            if (Test-Path $dllPath) {
+                Copy-Item -Path $dllPath -Destination $EngineBinDir -Force
+            }
+        }
+    }
+
     $EntryScript = Join-Path $RepoRoot "app\main.py"
     if (Test-Path $EntryScript) {
         Write-Host "[package.ps1] Running PyInstaller..."
@@ -59,6 +71,7 @@ if ($IsWindows -or $env:OS -eq "Windows_NT") {
         $BundleDir = Join-Path $DistDir "WarehouseSim"
         $ZipPath = Join-Path $DistDir "WarehouseSim-win64.zip"
         if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
+        $ProgressPreference = "SilentlyContinue"
         Compress-Archive -Path "$BundleDir\*" -DestinationPath $ZipPath
         Write-Host "[package.ps1] Created $ZipPath"
     } else {

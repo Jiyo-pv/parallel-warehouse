@@ -29,6 +29,7 @@ double kernel_wtime_sec(void) {
 
 static void apply_omp_settings(const Input *in) {
 #ifdef _OPENMP
+    omp_set_dynamic(0);
     if (in->omp_threads > 0) {
         omp_set_num_threads(in->omp_threads);
     }
@@ -125,7 +126,7 @@ int run_k1_bfs(const Input *in, int *dist_fields) {
     const int n_tasks = in->n_tasks;
     int alloc_err = 0;
 
-    #pragma omp parallel reduction(|:alloc_err)
+    #pragma omp parallel reduction(|:alloc_err) if (in->omp_threads > 1 && n_tasks > 1)
     {
         int *queue = (int *)malloc((size_t)N * sizeof(int));
         if (!queue) {
@@ -235,7 +236,7 @@ int run_k3_auction(const Input *in, const int *dist_fields, int *robot_to_task, 
     }
 
     int r;
-    #pragma omp parallel for schedule(runtime) if (R * T > 1024)
+    #pragma omp parallel for schedule(runtime) if (in->omp_threads > 1 && R > 1)
     for (r = 0; r < R; ++r) {
         int rx = in->idle[r].x;
         int ry = in->idle[r].y;
@@ -272,7 +273,7 @@ int run_k3_auction(const Input *in, const int *dist_fields, int *robot_to_task, 
             int any_bid = 0;
 
             int r;
-            #pragma omp parallel for schedule(runtime) reduction(|:any_bid) if (R * T > 16384)
+            #pragma omp parallel for schedule(runtime) reduction(|:any_bid) if (in->omp_threads > 1 && R > 1)
             for (r = 0; r < R; ++r) {
                 if (robot_to_task[r] != -1) {
                     bid_task[r] = -1;
@@ -717,19 +718,41 @@ int run_k4_astar(const Input *in, const int *dist_fields, const int *robot_to_ta
     const int drop_w = in->drop_ticks > 0 ? in->drop_ticks : 0;
     int err = 0;
 
-    #pragma omp parallel reduction(|:err)
+    #pragma omp parallel reduction(|:err) if (in->omp_threads > 1)
     {
-        AStarScratch sc;
-        sc.g_score = (int *)malloc((size_t)N * sizeof(int));
-        sc.parent = (int *)malloc((size_t)N * sizeof(int));
-        sc.seen_gen = (int *)calloc((size_t)N, sizeof(int));
-        sc.closed_gen = (int *)calloc((size_t)N, sizeof(int));
-        sc.gen = 0;
-        sc.heap.data = NULL;
-        sc.heap.size = 0;
-        sc.heap.cap = 0;
+#ifdef _OPENMP
+        int tid_sc = omp_get_thread_num();
+#else
+        int tid_sc = 0;
+#endif
+        static AStarScratch tls_sc[64];
+        static int tls_cap[64];
+        AStarScratch local_sc = {0};
+        AStarScratch *scp = (tid_sc >= 0 && tid_sc < 64) ? &tls_sc[tid_sc] : &local_sc;
+        int cur_cap = (tid_sc >= 0 && tid_sc < 64) ? tls_cap[tid_sc] : 0;
 
-        if (!sc.g_score || !sc.parent || !sc.seen_gen || !sc.closed_gen) {
+        if (N > cur_cap) {
+            free(scp->g_score);
+            free(scp->parent);
+            free(scp->seen_gen);
+            free(scp->closed_gen);
+            scp->g_score = (int *)malloc((size_t)N * sizeof(int));
+            scp->parent = (int *)malloc((size_t)N * sizeof(int));
+            scp->seen_gen = (int *)calloc((size_t)N, sizeof(int));
+            scp->closed_gen = (int *)calloc((size_t)N, sizeof(int));
+            scp->gen = 0;
+            if (tid_sc >= 0 && tid_sc < 64 && scp->g_score && scp->parent && scp->seen_gen && scp->closed_gen) {
+                tls_cap[tid_sc] = N;
+            }
+        }
+        /* Handle gen wraparound safely */
+        if (scp->gen > 1000000000 && scp->seen_gen && scp->closed_gen) {
+            memset(scp->seen_gen, 0, (size_t)N * sizeof(int));
+            memset(scp->closed_gen, 0, (size_t)N * sizeof(int));
+            scp->gen = 0;
+        }
+
+        if (!scp->g_score || !scp->parent || !scp->seen_gen || !scp->closed_gen) {
             err = 1;
         } else {
 #ifdef _OPENMP
@@ -741,7 +764,7 @@ int run_k4_astar(const Input *in, const int *dist_fields, const int *robot_to_ta
                 if (slot < count) {
                     int r_idx = assigned_robots[slot];
                     int t_idx = robot_to_task[r_idx];
-                    if (plan_single_robot_k4(in, dist_fields, &sc, r_idx, t_idx, pick_w, drop_w, tid, &plans[slot]) != 0) {
+                    if (plan_single_robot_k4(in, dist_fields, scp, r_idx, t_idx, pick_w, drop_w, tid, &plans[slot]) != 0) {
                         err = 1;
                     }
                 }
@@ -751,7 +774,7 @@ int run_k4_astar(const Input *in, const int *dist_fields, const int *robot_to_ta
                 for (i = 0; i < count; ++i) {
                     int r_idx = assigned_robots[i];
                     int t_idx = robot_to_task[r_idx];
-                    if (plan_single_robot_k4(in, dist_fields, &sc, r_idx, t_idx, pick_w, drop_w, omp_get_thread_num(), &plans[i]) != 0) {
+                    if (plan_single_robot_k4(in, dist_fields, scp, r_idx, t_idx, pick_w, drop_w, omp_get_thread_num(), &plans[i]) != 0) {
                         err = 1;
                     }
                 }
@@ -760,18 +783,20 @@ int run_k4_astar(const Input *in, const int *dist_fields, const int *robot_to_ta
             for (int i = 0; i < count; ++i) {
                 int r_idx = assigned_robots[i];
                 int t_idx = robot_to_task[r_idx];
-                if (plan_single_robot_k4(in, dist_fields, &sc, r_idx, t_idx, pick_w, drop_w, 0, &plans[i]) != 0) {
+                if (plan_single_robot_k4(in, dist_fields, scp, r_idx, t_idx, pick_w, drop_w, 0, &plans[i]) != 0) {
                     err = 1;
                 }
             }
 #endif
         }
 
-        free(sc.g_score);
-        free(sc.parent);
-        free(sc.seen_gen);
-        free(sc.closed_gen);
-        free(sc.heap.data);
+        if (scp == &local_sc) {
+            free(local_sc.g_score);
+            free(local_sc.parent);
+            free(local_sc.seen_gen);
+            free(local_sc.closed_gen);
+            free(local_sc.heap.data);
+        }
     }
 
     s_k4_rot = (s_k4_rot + count) % 1024;
