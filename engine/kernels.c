@@ -32,6 +32,7 @@ static void apply_omp_settings(const Input *in) {
     if (in->omp_threads > 0) {
         omp_set_num_threads(in->omp_threads);
     }
+#if _OPENMP >= 200805
     omp_sched_t sched = omp_sched_static;
     if (in->omp_schedule == OMP_SCHED_DYNAMIC) {
         sched = omp_sched_dynamic;
@@ -39,6 +40,7 @@ static void apply_omp_settings(const Input *in) {
         sched = omp_sched_guided;
     }
     omp_set_schedule(sched, 0);
+#endif
 #else
     (void)in;
 #endif
@@ -129,8 +131,9 @@ int run_k1_bfs(const Input *in, int *dist_fields) {
         if (!queue) {
             alloc_err = 1;
         } else {
+            int t;
             #pragma omp for schedule(runtime)
-            for (int t = 0; t < n_tasks; ++t) {
+            for (t = 0; t < n_tasks; ++t) {
                 int *df = dist_fields + (size_t)t * (size_t)N;
                 for (int i = 0; i < N; ++i) {
                     df[i] = -1;
@@ -231,8 +234,9 @@ int run_k3_auction(const Input *in, const int *dist_fields, int *robot_to_task, 
         owner[t] = -1;
     }
 
+    int r;
     #pragma omp parallel for schedule(runtime)
-    for (int r = 0; r < R; ++r) {
+    for (r = 0; r < R; ++r) {
         int rx = in->idle[r].x;
         int ry = in->idle[r].y;
         int rcell = in_bounds(rx, ry, in->W, in->H) ? (ry * in->W + rx) : -1;
@@ -267,8 +271,9 @@ int run_k3_auction(const Input *in, const int *dist_fields, int *robot_to_task, 
         while (phase_rounds < max_rounds_per_phase) {
             int any_bid = 0;
 
+            int r;
             #pragma omp parallel for schedule(runtime) reduction(|:any_bid)
-            for (int r = 0; r < R; ++r) {
+            for (r = 0; r < R; ++r) {
                 if (robot_to_task[r] != -1) {
                     bid_task[r] = -1;
                     continue;
@@ -640,8 +645,9 @@ int run_k4_astar(const Input *in, const int *dist_fields, const int *robot_to_ta
         if (!sc.g_score || !sc.parent || !sc.seen_gen || !sc.closed_gen) {
             err = 1;
         } else {
+            int i;
             #pragma omp for schedule(runtime)
-            for (int i = 0; i < count; ++i) {
+            for (i = 0; i < count; ++i) {
                 int r_idx = assigned_robots[i];
                 int t_idx = robot_to_task[r_idx];
                 const IdleRobot *rob = &in->idle[r_idx];
