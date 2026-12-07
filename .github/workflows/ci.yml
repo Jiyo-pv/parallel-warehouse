@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "m1", "m2", "m3", "m4", "m5", "m6"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux build dependencies (GCC, CMake, OpenMPI)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gcc openmpi-bin libopenmpi-dev
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Build C engines (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          chmod +x scripts/build.sh
+          ./scripts/build.sh
+
+      - name: Build C engines (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/build.ps1 -Configuration Release
+
+      - name: Run C kernel self-tests (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ./engine/build/bench_kernels
+
+      - name: Run C kernel self-tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./engine/build/Release/bench_kernels.exe
+
+      - name: Run Python simulation & engine tests
+        run: |
+          python -m pytest tests/test_sim.py -v
