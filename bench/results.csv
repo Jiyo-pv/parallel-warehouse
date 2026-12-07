@@ -1,0 +1,2 @@
+execution_mode,mpi_ranks,omp_threads,processing_units,warehouse_size,shelf_count,robot_count,trials,avg_total_execution_time_s,avg_k1_ms,avg_k3_ms,avg_k4_ms,avg_total_ms,speedup,efficiency_pct,kernel_speedup,kernel_efficiency_pct,status,notes
+PyEngine,1,1,1,144,24,4,2,0.202776,1.291972,0.011491,0.183783,1.534936,,,,,COMPLETED,loaded from SQLite
