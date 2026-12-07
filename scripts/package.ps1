@@ -46,6 +46,7 @@ if ($IsWindows -or $env:OS -eq "Windows_NT") {
             "--clean",
             "--onedir",
             "--name", "WarehouseSim",
+            "--paths", $RepoRoot,
             "--distpath", $DistDir,
             "--workpath", $PyInstallerWork,
             "--specpath", $PyInstallerWork,
