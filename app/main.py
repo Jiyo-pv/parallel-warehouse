@@ -60,35 +60,157 @@ from app.warehouse import Warehouse
 # Color Palette & Theme Constants
 # ---------------------------------------------------------------------------
 
-BG_APP = (13, 17, 23)
-BG_PANEL = (22, 27, 34)
-BG_CARD = (30, 37, 47)
-BG_CARD_ALT = (26, 32, 41)
-BG_INPUT = (17, 22, 29)
-BORDER_SUBTLE = (48, 54, 61)
-BORDER_FOCUS = (56, 189, 248)
+BG_APP = (15, 20, 30)
+BG_PANEL = (24, 31, 46)
+BG_CARD = (30, 39, 58)
+BG_CARD_ALT = (24, 31, 46)
+BG_INPUT = (15, 20, 30)
+BORDER_SUBTLE = (52, 65, 92)
+BORDER_FOCUS = (56, 168, 255)
 
-TEXT_PRIMARY = (240, 246, 252)
-TEXT_MUTED = (139, 148, 158)
-TEXT_DIM = (99, 110, 123)
+TEXT_PRIMARY = (236, 241, 250)
+TEXT_MUTED = (144, 158, 184)
+TEXT_DIM = (110, 125, 150)
 
-ACCENT_CYAN = (56, 189, 248)
+ACCENT_CYAN = (56, 168, 255)
 ACCENT_INDIGO = (129, 140, 248)
 ACCENT_GREEN = (52, 211, 153)
 ACCENT_AMBER = (251, 191, 36)
 ACCENT_RED = (248, 113, 113)
 ACCENT_VIOLET = (167, 139, 250)
 
-FLOOR_EVEN = (24, 30, 39)
-FLOOR_ODD = (21, 27, 35)
-GRID_LINE = (36, 44, 56)
-HOME_PAD = (40, 52, 70)
-DOCK_BASE = (52, 42, 86)
-DOCK_BORDER = (139, 92, 246)
+FLOOR_EVEN = (33, 42, 61)
+FLOOR_ODD = (29, 37, 54)
+GRID_LINE = (22, 28, 42)
+HOME_PAD = (42, 54, 82)
+DOCK_BASE = (16, 78, 60)
+DOCK_BORDER = (52, 211, 153)
 SHELF_BODY = (51, 65, 85)
 SHELF_TOP = (71, 85, 105)
 SHELF_LEFT = (45, 57, 75)
 SHELF_RIGHT = (34, 44, 58)
+
+SKU_PALETTE: tuple[tuple[int, int, int], ...] = (
+    (231, 111, 81),   # Coral
+    (244, 162, 97),   # Peach
+    (233, 196, 106),  # Sand
+    (42, 157, 143),   # Teal
+    (56, 168, 255),   # Sky
+    (167, 139, 250),  # Violet
+    (244, 114, 182),  # Pink
+    (52, 211, 153),   # Mint
+    (251, 191, 36),   # Gold
+    (96, 165, 250),   # Blue
+    (163, 230, 53),   # Lime
+    (251, 146, 60),   # Orange
+)
+
+
+def sku_color(pid: int) -> tuple[int, int, int]:
+    """Return a distinct, vibrant product/shelf color for ``pid``."""
+    return SKU_PALETTE[pid % len(SKU_PALETTE)]
+
+
+def shade_color(rgb: tuple[int, int, int], factor: float) -> tuple[int, int, int]:
+    """Scale an RGB color by ``factor`` and clamp to [0, 255]."""
+    return tuple(max(0, min(255, int(v * factor))) for v in rgb)
+
+
+def draw_robot_sprite(
+    surface: pygame.Surface,
+    fonts: "FontCache",
+    x: float,
+    y: float,
+    sz: float,
+    idle: bool,
+    fdx: float,
+    fdy: float,
+    carry_col: tuple[int, int, int] | None,
+    label: str,
+    moving: bool = False,
+    phase: float = 0.0,
+) -> None:
+    """Draw a detailed articulated robot (treads, torso, arms, head with eyes, antenna, carried crate)."""
+    ix = int(x)
+    bob = int(round(math.sin(phase) * 1.8)) if moving else 0
+    iy = int(y) + bob
+    w = max(16, int(sz * 0.68))
+    h = max(14, int(sz * 0.56))
+
+    pygame.draw.ellipse(surface, (8, 10, 16), (ix - w // 2 - 3, int(y) + h // 3, w + 6, h // 2 + 4))
+
+    if moving and (fdx != 0 or fdy != 0):
+        nlen = math.hypot(fdx, fdy) or 1.0
+        bx, by = -fdx / nlen, -fdy / nlen
+        px_n, py_n = -by, bx
+        trail_col = (251, 146, 60) if carry_col is None else carry_col
+        for off in (-w * 0.24, 0.0, w * 0.24):
+            sx = ix + int(bx * (w * 0.45) + px_n * off)
+            sy = iy + int(by * (h * 0.45) + py_n * off)
+            ex = sx + int(bx * max(6, sz * 0.28))
+            ey = sy + int(by * max(6, sz * 0.28))
+            pygame.draw.line(surface, shade_color(trail_col, 0.8), (sx, sy), (ex, ey), 2)
+
+    tw = max(4, int(w * 0.22))
+    th = max(8, int(h * 0.72))
+    for side in (-1, 1):
+        tx = ix + side * (w // 2 + 1) - (tw if side == 1 else 0)
+        ty = iy - th // 2 + 2
+        pygame.draw.rect(surface, (20, 24, 34), (tx, ty, tw, th), border_radius=2)
+        pygame.draw.rect(surface, (55, 65, 85), (tx, ty, tw, th), 1, border_radius=2)
+        step = int(phase * 1.5) % 4 if moving else 0
+        for cy in range(ty + 1 + (step % 3), ty + th - 1, 3):
+            pygame.draw.line(surface, (110, 125, 150), (tx + 1, cy), (tx + tw - 2, cy), 1)
+
+    arm_w = max(3, int(w * 0.16))
+    arm_h = max(7, int(h * 0.46))
+    swing = int(math.sin(phase) * 2) if moving and carry_col is None else 0
+    for side in (-1, 1):
+        ax = ix + side * (w // 2 - 1) - (arm_w if side == -1 else 0)
+        ay = (iy - h // 2 - 2) if carry_col is not None else (iy - 2 + side * swing)
+        pygame.draw.rect(surface, (95, 115, 148), (ax, ay, arm_w, arm_h), border_radius=2)
+        pygame.draw.rect(surface, (30, 38, 54), (ax, ay, arm_w, arm_h), 1, border_radius=2)
+
+    trim = (56, 189, 248) if idle else (251, 146, 60)
+    torso = pygame.Rect(ix - w // 2 + 2, iy - h // 3, w - 4, int(h * 0.68))
+    pygame.draw.rect(surface, (46, 60, 88), torso, border_radius=4)
+    pygame.draw.rect(surface, trim, torso, 2, border_radius=4)
+    core_col = (56, 189, 248) if idle else ((52, 211, 153) if moving else (250, 204, 21))
+    pygame.draw.circle(surface, core_col, (ix, torso.centery + 1), max(2, w // 9))
+
+    hw = max(10, int(w * 0.68))
+    hh = max(7, int(h * 0.44))
+    head = pygame.Rect(ix - hw // 2, torso.top - hh + 2, hw, hh)
+    pygame.draw.rect(surface, (68, 86, 122), head, border_radius=4)
+    pygame.draw.rect(surface, trim, head, 1, border_radius=4)
+
+    ant_y = head.top - max(4, int(sz * 0.12))
+    pygame.draw.line(surface, (190, 205, 230), (ix, head.top), (ix, ant_y), 1)
+    pulse = moving and int(phase) % 2 == 0
+    led_col = (110, 255, 200) if pulse else ((56, 189, 248) if idle else (253, 224, 71))
+    pygame.draw.circle(surface, led_col, (ix, ant_y), 2)
+
+    ex_off = int(max(-1.0, min(1.0, fdx)) * max(1, hw * 0.14))
+    ey_off = int(max(-1.0, min(1.0, fdy)) * max(1, hh * 0.14))
+    eye_col = (125, 211, 252) if idle else (253, 224, 71)
+    eye_r = max(1, hw // 8)
+    for es in (-1, 1):
+        pygame.draw.circle(surface, eye_col, (head.centerx + es * max(2, hw // 4) + ex_off, head.centery + ey_off), eye_r)
+
+    f10 = fonts.get(10, bold=True)
+    f11b = fonts.get(11, bold=True)
+    if carry_col is not None:
+        cw = max(10, int(w * 0.56))
+        cr = pygame.Rect(ix - cw // 2, head.top - cw + 2, cw, cw - 1)
+        pygame.draw.rect(surface, shade_color(carry_col, 0.72), (cr.x, cr.y + 3, cr.w, cr.h), border_radius=2)
+        pygame.draw.rect(surface, carry_col, cr, border_radius=2)
+        pygame.draw.rect(surface, (255, 255, 255), cr, 1, border_radius=2)
+        draw_text(surface, f10, label, cr.center, (15, 20, 30) if sum(carry_col) > 380 else (255, 255, 255), anchor="center")
+    else:
+        lw_r = f11b.size(label)[0] + 8
+        lr = pygame.Rect(ix - lw_r // 2, torso.bottom + 1, lw_r, 14)
+        pygame.draw.rect(surface, (12, 16, 26), lr, border_radius=4)
+        draw_text(surface, f11b, label, lr.center, (235, 242, 255), anchor="center")
 
 ROBOT_PALETTE: tuple[tuple[int, int, int], ...] = (
     (56, 189, 248),   # Cyan
@@ -1060,87 +1182,162 @@ class SetupScreen:
     ) -> None:
         surface.fill(BG_APP)
         w, h = surface.get_size()
-        margin = max(24, min(48, w // 28))
+        margin = max(20, min(36, w // 32))
 
-        # Top Title Header
-        header_rect = pygame.Rect(margin, 22, w - 2 * margin, 74)
-        draw_panel(surface, header_rect, bg=BG_PANEL, border=BORDER_SUBTLE, radius=12)
+        # Clean Reference Header
         draw_text(
             surface,
-            fonts.get(24, bold=True),
-            "Parallel Warehouse Simulation & Multi-Robot Retrieval",
-            (header_rect.x + 22, header_rect.y + 14),
+            fonts.get(26, bold=True),
+            "Parallel Warehouse Management",
+            (margin, 16),
             TEXT_PRIMARY,
         )
-        host_tag = f"{socket.gethostname()}  |  {'Windows' if sys.platform == 'win32' else 'Linux'}  |  {os.cpu_count() or 1} Logical Cores"
+        host_tag = (
+            f"Multi-Robot Box Retrieval Simulation  •  MPI + OpenMP Planning Engine  •  "
+            f"{socket.gethostname()} ({os.cpu_count() or 1} cores)"
+        )
         draw_text(
             surface,
-            fonts.get(13, mono=True),
+            fonts.get(13),
             host_tag,
-            (header_rect.x + 22, header_rect.y + 46),
-            ACCENT_CYAN,
+            (margin, 48),
+            TEXT_MUTED,
         )
 
-        # Two main configuration cards
-        cards_top = header_rect.bottom + 18
-        cards_bottom = h - 92
-        cards_h = max(360, cards_bottom - cards_top)
-        gap = 20
-        col_w = (w - 2 * margin - gap) // 2
-        left_card = pygame.Rect(margin, cards_top, col_w, cards_h)
-        right_card = pygame.Rect(margin + col_w + gap, cards_top, w - margin - (margin + col_w + gap), cards_h)
+        # Left column: Stacked Warehouse Config + Compute/CPU Pooling
+        # Right column: How It Works & Visual Guide + Legend
+        cards_top = 78
+        cards_bottom = h - 74
+        total_h = max(360, cards_bottom - cards_top)
+        gap = 16
+        left_w = max(380, min(560, int((w - 2 * margin - gap) * 0.48)))
+        right_x = margin + left_w + gap
+        right_w = max(300, w - margin - right_x)
 
-        self._draw_warehouse_card(surface, hits, fonts, left_card, mouse_pos)
-        self._draw_compute_card(surface, hits, fonts, right_card, mouse_pos)
+        top_h = int(total_h * 0.50)
+        bot_h = total_h - top_h - 12
+        top_card = pygame.Rect(margin, cards_top, left_w, top_h)
+        bot_card = pygame.Rect(margin, cards_top + top_h + 12, left_w, bot_h)
+        guide_card = pygame.Rect(right_x, cards_top, right_w, total_h)
 
-        # Bottom Launch Bar
+        self._draw_warehouse_card(surface, hits, fonts, top_card, mouse_pos)
+        self._draw_compute_card(surface, hits, fonts, bot_card, mouse_pos)
+        self._draw_guide_card(surface, fonts, guide_card)
+
+        # Bottom Launch Bar (aligned cleanly under left column or centered)
+        btn_y = h - 58
         if on_compare is not None:
-            btn_gap = 16
-            cta_w = min(330, max(220, (w - 2 * margin - btn_gap) // 2))
-            cmp_w = min(300, max(200, (w - 2 * margin - btn_gap) // 2))
-            total_w = cta_w + btn_gap + cmp_w
-            start_x = (w - total_w) // 2
-            cta_rect = pygame.Rect(start_x, h - 72, cta_w, 48)
-            cmp_rect = pygame.Rect(start_x + cta_w + btn_gap, h - 72, cmp_w, 48)
+            btn_gap = 12
+            cta_w = min(280, max(200, (left_w - btn_gap) // 2))
+            cmp_w = min(280, max(200, left_w - cta_w - btn_gap))
+            cta_rect = pygame.Rect(margin, btn_y, cta_w, 42)
+            cmp_rect = pygame.Rect(margin + cta_w + btn_gap, btn_y, cmp_w, 42)
             ui_button(
                 surface,
                 hits,
                 fonts,
                 cta_rect,
-                "Start Warehouse Simulation  [Enter]",
+                "START SIMULATION  [Enter]",
                 on_start,
                 mouse_pos,
                 accent=True,
-                font_size=15,
-                radius=10,
+                font_size=14,
+                radius=8,
             )
             ui_button(
                 surface,
                 hits,
                 fonts,
                 cmp_rect,
-                "Compare Serial vs Parallel",
+                "COMPARE SERIAL VS PARALLEL",
                 on_compare,
                 mouse_pos,
                 active=True,
-                font_size=15,
-                radius=10,
+                font_size=13,
+                radius=8,
             )
         else:
-            cta_w = min(360, max(240, w // 4))
-            cta_rect = pygame.Rect((w - cta_w) // 2, h - 72, cta_w, 48)
+            cta_rect = pygame.Rect(margin, btn_y, min(300, left_w), 42)
             ui_button(
                 surface,
                 hits,
                 fonts,
                 cta_rect,
-                "Start Warehouse Simulation  [Enter]",
+                "START SIMULATION  [Enter]",
                 on_start,
                 mouse_pos,
                 accent=True,
-                font_size=16,
-                radius=10,
+                font_size=14,
+                radius=8,
             )
+
+    def _draw_guide_card(
+        self,
+        surface: pygame.Surface,
+        fonts: FontCache,
+        rect: pygame.Rect,
+    ) -> None:
+        draw_panel(surface, rect, bg=BG_PANEL, border=BORDER_SUBTLE, radius=10)
+        draw_text(surface, fonts.get(12, bold=True), "HOW IT WORKS & VISUAL GUIDE", (rect.x + 14, rect.y + 10), ACCENT_CYAN)
+        pygame.draw.line(surface, BORDER_SUBTLE, (rect.x + 14, rect.y + 30), (rect.right - 14, rect.y + 30), 1)
+
+        lines = [
+            "1. Each shelf holds one SKU — its ID & stock bar appear on the map.",
+            "2. Submit a request from the right panel (or click +5 Burst Orders).",
+            "3. Insufficient stock rejects the request immediately (no robot moves).",
+            "4. Trips are assigned via OpenMP/MPI auction, routed with A*, and de-conflicted with space-time reservation.",
+            "5. Active robots show a Request Badge above them (e.g. #7 SKU-000 -> DZ1).",
+            "6. Drop Zones (DZ1–DZn) at the top receive boxes and flash on delivery.",
+            "7. Use Compare Serial vs Parallel to race both engines on the exact same test.",
+        ]
+        legend_h = min(194, max(150, int(rect.height * 0.36)))
+        legend_y = rect.bottom - legend_h - 14
+        gy = rect.y + 42
+        max_tw = rect.width - 36
+        guide_f = fonts.get(12 if rect.width < 480 else 13)
+        line_step = 18 if rect.width < 480 else 21
+        for line in lines:
+            words = line.split(" ")
+            cur = ""
+            for w_tok in words:
+                cand = (cur + " " + w_tok).strip()
+                if guide_f.size(cand)[0] <= max_tw:
+                    cur = cand
+                else:
+                    if gy + line_step <= legend_y - 8:
+                        draw_text(surface, guide_f, cur, (rect.x + 18, gy), TEXT_PRIMARY)
+                        gy += line_step
+                    cur = "   " + w_tok
+            if cur and gy + line_step <= legend_y - 8:
+                draw_text(surface, guide_f, cur, (rect.x + 18, gy), TEXT_PRIMARY)
+                gy += line_step + 4
+
+        # Mini visual legend inside right card
+        leg_r = pygame.Rect(rect.x + 14, legend_y, rect.width - 28, legend_h)
+        draw_panel(surface, leg_r, bg=BG_APP, border=BORDER_SUBTLE, radius=10)
+        draw_text(surface, fonts.get(12, bold=True), "LEGEND", (leg_r.x + 14, leg_r.y + 8), ACCENT_CYAN)
+        pygame.draw.line(surface, BORDER_SUBTLE, (leg_r.x + 14, leg_r.y + 26), (leg_r.right - 14, leg_r.y + 26), 1)
+
+        lx0 = leg_r.x + 22
+        tx0 = lx0 + 70
+        dz = pygame.Rect(lx0, leg_r.y + 36, 54, 30)
+        pygame.draw.rect(surface, DOCK_BASE, dz, border_radius=5)
+        pygame.draw.rect(surface, DOCK_BORDER, dz, 2, border_radius=5)
+        draw_text(surface, fonts.get(11, bold=True), "DZ1", dz.center, (180, 255, 220), anchor="center")
+        draw_text_clipped(surface, fonts.get(12), "Drop Zone (Collection bay — flashes on delivery)", pygame.Rect(tx0, dz.y + 6, leg_r.right - tx0 - 10, 20), TEXT_PRIMARY)
+
+        sh = pygame.Rect(lx0, leg_r.y + 76, 54, 34)
+        pygame.draw.rect(surface, (231, 111, 81), sh, border_radius=5)
+        draw_text(surface, fonts.get(10, bold=True), "SKU-0", (sh.centerx, sh.y + 10), (15, 20, 30), anchor="center")
+        draw_text(surface, fonts.get(9, bold=True), "20/20", (sh.centerx, sh.y + 24), (15, 20, 30), anchor="center")
+        draw_text_clipped(surface, fonts.get(12), "Shelf (1 SKU per shelf; click on map to select)", pygame.Rect(tx0, sh.y + 8, leg_r.right - tx0 - 10, 20), TEXT_PRIMARY)
+
+        rbx, rby = lx0 + 27, leg_r.y + legend_h - 24
+        badge = pygame.Rect(rbx - 40, rby - 34, 80, 16)
+        pygame.draw.rect(surface, (231, 111, 81), badge, border_radius=8)
+        draw_text(surface, fonts.get(9, bold=True), "#7 S0->DZ1", badge.center, (15, 20, 30), anchor="center")
+        draw_robot_sprite(surface, fonts, rbx, rby, 26, False, 0, -1, (231, 111, 81), "R0")
+        draw_text_clipped(surface, fonts.get(12), "Active Robot with Request ID & Drop Zone badge", pygame.Rect(tx0, rby - 10, leg_r.right - tx0 - 10, 20), TEXT_PRIMARY)
 
     def _draw_warehouse_card(
         self,
@@ -1150,87 +1347,82 @@ class SetupScreen:
         rect: pygame.Rect,
         mouse_pos: tuple[int, int],
     ) -> None:
-        draw_panel(surface, rect, bg=BG_PANEL, border=BORDER_SUBTLE, radius=12)
-        pad = 22
+        draw_panel(surface, rect, bg=BG_PANEL, border=BORDER_SUBTLE, radius=10)
+        pad = 14
         cx = rect.x + pad
         cw = rect.width - 2 * pad
-        y = rect.y + 18
+        draw_text(surface, fonts.get(12, bold=True), "WAREHOUSE CONFIGURATION", (cx, rect.y + 10), ACCENT_CYAN)
+        pygame.draw.line(surface, BORDER_SUBTLE, (cx, rect.y + 30), (rect.right - pad, rect.y + 30), 1)
+        y = rect.y + 38
 
-        draw_text(surface, fonts.get(18, bold=True), "1. Warehouse & Fleet", (cx, y), TEXT_PRIMARY)
-        y += 32
-
-        draw_text(surface, fonts.get(13), "Warehouse Size (Shelves / Layout)", (cx, y), TEXT_MUTED)
-        y += 22
         ui_segmented(
             surface,
             hits,
             fonts,
-            pygame.Rect(cx, y, cw, 36),
+            pygame.Rect(cx, y, cw, 30),
             [("12 Shelves", 12), ("24 Shelves", 24), ("48 Shelves", 48)],
             self.cfg.n_shelves,
             lambda v: setattr(self.cfg, "n_shelves", int(v)),
             mouse_pos,
+            font_size=12,
         )
-        y += 50
+        y += 38
 
-        row_h = 34
-        step_gap = 12
+        col_gap = 10
+        half_w = (cw - col_gap) // 2
+        row_h = 28
+        gap = 8
+        lw = int(half_w * 0.50)
+
         ui_stepper(
-            surface, hits, fonts, pygame.Rect(cx, y, cw, row_h),
-            "Robots (R0..Rn)", str(self.cfg.n_robots),
+            surface, hits, fonts, pygame.Rect(cx, y, half_w, row_h),
+            "Robots", str(self.cfg.n_robots),
             lambda: setattr(self.cfg, "n_robots", max(1, self.cfg.n_robots - 1)),
             lambda: setattr(self.cfg, "n_robots", min(16, self.cfg.n_robots + 1)),
-            mouse_pos, can_dec=self.cfg.n_robots > 1, can_inc=self.cfg.n_robots < 16,
+            mouse_pos, can_dec=self.cfg.n_robots > 1, can_inc=self.cfg.n_robots < 16, label_width=lw,
         )
-        y += row_h + step_gap
-
         ui_stepper(
-            surface, hits, fonts, pygame.Rect(cx, y, cw, row_h),
-            "Shelf Capacity", str(self.cfg.shelf_cap),
+            surface, hits, fonts, pygame.Rect(cx + half_w + col_gap, y, cw - half_w - col_gap, row_h),
+            "Shelf Cap", str(self.cfg.shelf_cap),
             lambda: setattr(self.cfg, "shelf_cap", max(5, self.cfg.shelf_cap - 5)),
             lambda: setattr(self.cfg, "shelf_cap", min(60, self.cfg.shelf_cap + 5)),
-            mouse_pos, can_dec=self.cfg.shelf_cap > 5, can_inc=self.cfg.shelf_cap < 60,
+            mouse_pos, can_dec=self.cfg.shelf_cap > 5, can_inc=self.cfg.shelf_cap < 60, label_width=lw,
         )
-        y += row_h + step_gap
+        y += row_h + gap
 
         ui_stepper(
-            surface, hits, fonts, pygame.Rect(cx, y, cw, row_h),
-            "Robot Carry Cap", str(self.cfg.carry_cap),
+            surface, hits, fonts, pygame.Rect(cx, y, half_w, row_h),
+            "Carry Cap", str(self.cfg.carry_cap),
             lambda: setattr(self.cfg, "carry_cap", max(1, self.cfg.carry_cap - 1)),
             lambda: setattr(self.cfg, "carry_cap", min(5, self.cfg.carry_cap + 1)),
-            mouse_pos, can_dec=self.cfg.carry_cap > 1, can_inc=self.cfg.carry_cap < 5,
+            mouse_pos, can_dec=self.cfg.carry_cap > 1, can_inc=self.cfg.carry_cap < 5, label_width=lw,
         )
-        y += row_h + step_gap
-
         ui_stepper(
-            surface, hits, fonts, pygame.Rect(cx, y, cw, row_h),
-            "Pick Wait Ticks", str(self.cfg.pick_ticks),
+            surface, hits, fonts, pygame.Rect(cx + half_w + col_gap, y, cw - half_w - col_gap, row_h),
+            "Pick Ticks", str(self.cfg.pick_ticks),
             lambda: setattr(self.cfg, "pick_ticks", max(0, self.cfg.pick_ticks - 1)),
             lambda: setattr(self.cfg, "pick_ticks", min(10, self.cfg.pick_ticks + 1)),
-            mouse_pos, can_dec=self.cfg.pick_ticks > 0, can_inc=self.cfg.pick_ticks < 10,
+            mouse_pos, can_dec=self.cfg.pick_ticks > 0, can_inc=self.cfg.pick_ticks < 10, label_width=lw,
         )
-        y += row_h + step_gap
+        y += row_h + gap
 
         ui_stepper(
-            surface, hits, fonts, pygame.Rect(cx, y, cw, row_h),
-            "Drop Wait Ticks", str(self.cfg.drop_ticks),
+            surface, hits, fonts, pygame.Rect(cx, y, half_w, row_h),
+            "Drop Ticks", str(self.cfg.drop_ticks),
             lambda: setattr(self.cfg, "drop_ticks", max(0, self.cfg.drop_ticks - 1)),
             lambda: setattr(self.cfg, "drop_ticks", min(10, self.cfg.drop_ticks + 1)),
-            mouse_pos, can_dec=self.cfg.drop_ticks > 0, can_inc=self.cfg.drop_ticks < 10,
+            mouse_pos, can_dec=self.cfg.drop_ticks > 0, can_inc=self.cfg.drop_ticks < 10, label_width=lw,
         )
-        y += row_h + step_gap + 4
-
-        draw_text(surface, fonts.get(13), "Initial Order Burst on Start", (cx, y), TEXT_MUTED)
-        y += 22
         ui_segmented(
             surface,
             hits,
             fonts,
-            pygame.Rect(cx, y, cw, 34),
-            [("Auto-Seed (6 Orders)", True), ("Empty Warehouse", False)],
+            pygame.Rect(cx + half_w + col_gap, y, cw - half_w - col_gap, row_h),
+            [("Seed 6", True), ("Empty", False)],
             self.cfg.auto_seed_burst,
             lambda v: setattr(self.cfg, "auto_seed_burst", bool(v)),
             mouse_pos,
+            font_size=11,
         )
 
     def _draw_compute_card(
@@ -1241,40 +1433,34 @@ class SetupScreen:
         rect: pygame.Rect,
         mouse_pos: tuple[int, int],
     ) -> None:
-        draw_panel(surface, rect, bg=BG_PANEL, border=BORDER_SUBTLE, radius=12)
-        pad = 22
+        draw_panel(surface, rect, bg=BG_PANEL, border=BORDER_SUBTLE, radius=10)
+        pad = 14
         cx = rect.x + pad
         cw = rect.width - 2 * pad
-        y = rect.y + 18
+        draw_text(surface, fonts.get(12, bold=True), "EXECUTION MODE & CPU POOLING", (cx, rect.y + 10), ACCENT_CYAN)
+        pygame.draw.line(surface, BORDER_SUBTLE, (cx, rect.y + 30), (rect.right - pad, rect.y + 30), 1)
+        y = rect.y + 38
 
-        draw_text(
-            surface, fonts.get(18, bold=True), "2. Compute & Parallelism", (cx, y), TEXT_PRIMARY
-        )
-        y += 32
-
-        draw_text(surface, fonts.get(13), "Execution Topology", (cx, y), TEXT_MUTED)
-        y += 22
         ui_segmented(
             surface,
             hits,
             fonts,
-            pygame.Rect(cx, y, cw, 36),
-            [("Single PC (Local)", "single"), ("Cluster LAN (TCP/UDP)", "cluster")],
+            pygame.Rect(cx, y, cw, 30),
+            [("Single PC", "single"), ("Cluster LAN", "cluster")],
             self.cfg.cluster_mode,
             lambda v: setattr(self.cfg, "cluster_mode", str(v)),
             mouse_pos,
+            font_size=12,
         )
-        y += 50
+        y += 38
 
         max_threads = max(16, (os.cpu_count() or 4) * 2)
         if self.cfg.cluster_mode == "single":
-            draw_text(surface, fonts.get(13), "Planning Engine Backend", (cx, y), TEXT_MUTED)
-            y += 22
             ui_segmented(
                 surface,
                 hits,
                 fonts,
-                pygame.Rect(cx, y, cw, 34),
+                pygame.Rect(cx, y, cw, 28),
                 [
                     ("Auto", "auto"),
                     ("OpenMP", "omp"),
@@ -1285,83 +1471,51 @@ class SetupScreen:
                 self.cfg.engine_mode,
                 lambda v: setattr(self.cfg, "engine_mode", str(v)),
                 mouse_pos,
-                font_size=12,
+                font_size=11,
             )
-            y += 44
+            y += 36
 
-            # Binary status pill
-            avail_bits = [
-                f"{k}:{'OK' if v else '--'}" for k, v in self.binaries.items()
-            ]
-            pill_rect = pygame.Rect(cx, y, cw, 28)
-            draw_panel(surface, pill_rect, bg=BG_INPUT, border=BORDER_SUBTLE, radius=6)
-            has_c = any(self.binaries.values())
-            draw_text_clipped(
-                surface,
-                fonts.get(12, mono=True),
-                "Detected C Engines -> " + "  |  ".join(avail_bits)
-                + ("" if has_c else "  (will use PyEngine fallback)"),
-                pill_rect.inflate(-12, 0),
-                ACCENT_GREEN if has_c else ACCENT_AMBER,
-                align="left",
-            )
-            y += 42
-
-            draw_text(
-                surface,
-                fonts.get(14, bold=True),
-                "Advanced: MPI Ranks x OpenMP Threads",
-                (cx, y),
-                ACCENT_INDIGO,
-            )
-            y += 26
-
+            col_gap = 10
+            half_w = (cw - col_gap) // 2
+            lw = int(half_w * 0.50)
             ui_stepper(
-                surface, hits, fonts, pygame.Rect(cx, y, cw, 34),
+                surface, hits, fonts, pygame.Rect(cx, y, half_w, 28),
                 "MPI Ranks", str(self.cfg.mpi_ranks),
                 lambda: setattr(self.cfg, "mpi_ranks", max(1, self.cfg.mpi_ranks - 1)),
                 lambda: setattr(self.cfg, "mpi_ranks", min(8, self.cfg.mpi_ranks + 1)),
-                mouse_pos,
-                can_dec=self.cfg.mpi_ranks > 1,
-                can_inc=self.cfg.mpi_ranks < 8,
+                mouse_pos, can_dec=self.cfg.mpi_ranks > 1, can_inc=self.cfg.mpi_ranks < 8, label_width=lw,
             )
-            y += 46
-
             ui_stepper(
-                surface, hits, fonts, pygame.Rect(cx, y, cw, 34),
-                "OpenMP Threads / Rank", str(self.cfg.omp_threads),
+                surface, hits, fonts, pygame.Rect(cx + half_w + col_gap, y, cw - half_w - col_gap, 28),
+                "OMP Threads", str(self.cfg.omp_threads),
                 lambda: setattr(self.cfg, "omp_threads", max(1, self.cfg.omp_threads - 1)),
                 lambda: setattr(self.cfg, "omp_threads", min(max_threads, self.cfg.omp_threads + 1)),
-                mouse_pos,
-                can_dec=self.cfg.omp_threads > 1,
-                can_inc=self.cfg.omp_threads < max_threads,
+                mouse_pos, can_dec=self.cfg.omp_threads > 1, can_inc=self.cfg.omp_threads < max_threads, label_width=lw,
             )
-            y += 46
+            y += 36
 
-            draw_text(surface, fonts.get(13), "OpenMP Schedule", (cx, y), TEXT_MUTED)
-            y += 22
             ui_segmented(
                 surface,
                 hits,
                 fonts,
-                pygame.Rect(cx, y, cw, 34),
+                pygame.Rect(cx, y, cw, 28),
                 [("static", "static"), ("dynamic", "dynamic"), ("guided", "guided")],
                 self.cfg.omp_schedule,
                 lambda v: setattr(self.cfg, "omp_schedule", str(v)),
                 mouse_pos,
+                font_size=11,
             )
-            y += 46
+            y += 34
 
             pu = self.cfg.mpi_ranks * self.cfg.omp_threads
-            summary_rect = pygame.Rect(cx, y, cw, 32)
-            draw_panel(surface, summary_rect, bg=BG_CARD_ALT, border=BORDER_SUBTLE, radius=6)
+            avail_bits = [f"{k}:{'OK' if v else '--'}" for k, v in self.binaries.items()]
+            info_txt = f"{self.cfg.mpi_ranks}r x {self.cfg.omp_threads}t = {pu} PUs  |  " + " ".join(avail_bits)
             draw_text_clipped(
                 surface,
-                fonts.get(13, bold=True, mono=True),
-                f"Processing Topology: {self.cfg.mpi_ranks} rank(s) x {self.cfg.omp_threads} thread(s) = {pu} PUs",
-                summary_rect.inflate(-14, 0),
-                ACCENT_CYAN,
-                align="center",
+                fonts.get(11, bold=True, mono=True),
+                info_txt,
+                pygame.Rect(cx, y, cw, 22),
+                ACCENT_GREEN if any(self.binaries.values()) else ACCENT_AMBER,
             )
         else:
             # Cluster LAN UI
@@ -1747,6 +1901,16 @@ def render_map_2d(
     hovered_tip: str | None = None
     hovered_sku: int | None = None
 
+    # Outer frame & Drop Zone banner strip
+    grid_r = pygame.Rect(int(ox) - 4, int(oy) - 4, int(gw * cell) + 8, int(gh * cell) + 8)
+    pygame.draw.rect(surface, (22, 28, 42), grid_r, border_radius=8)
+    pygame.draw.rect(surface, BORDER_SUBTLE, grid_r, 1, border_radius=8)
+    if oy - viewport.y >= 20:
+        dz_banner = pygame.Rect(int(ox), int(oy) - 21, int(gw * cell), 16)
+        pygame.draw.rect(surface, (16, 56, 46), dz_banner, border_radius=4)
+        pygame.draw.rect(surface, DOCK_BORDER, dz_banner, 1, border_radius=4)
+        draw_text(surface, fonts.get(10, bold=True), "DROP ZONE  (COLLECTION BAYS)", dz_banner.center, (167, 243, 208), anchor="center")
+
     # 1. Floor tiles, home pads, and drop-zone docks
     for gy in range(gh):
         for gx in range(gw):
@@ -1761,12 +1925,11 @@ def render_map_2d(
 
             pos = (gx, gy)
             base_col = FLOOR_EVEN if (gx + gy) % 2 == 0 else FLOOR_ODD
-            pygame.draw.rect(surface, base_col, tile_rect)
-            pygame.draw.rect(surface, GRID_LINE, tile_rect, 1)
+            pygame.draw.rect(surface, base_col, tile_rect.inflate(-1, -1), border_radius=3)
 
             if pos in homes:
                 pad_r = tile_rect.inflate(-max(4, int(cell * 0.18)), -max(4, int(cell * 0.18)))
-                pygame.draw.rect(surface, HOME_PAD, pad_r, border_radius=4)
+                pygame.draw.rect(surface, HOME_PAD, pad_r, 1, border_radius=4)
                 if cell >= 22:
                     draw_text(
                         surface,
@@ -1781,61 +1944,64 @@ def render_map_2d(
                 pad_r = tile_rect.inflate(-max(2, int(cell * 0.1)), -max(2, int(cell * 0.1)))
                 pygame.draw.rect(surface, DOCK_BASE, pad_r, border_radius=5)
                 pygame.draw.rect(surface, DOCK_BORDER, pad_r, 2, border_radius=5)
-                if cell >= 20:
+                if cell >= 18:
                     draw_text(
                         surface,
-                        fonts.get(max(10, int(cell * 0.3)), bold=True, mono=True),
-                        f"D{dock_idx_map[pos]}",
+                        fonts.get(max(9, int(cell * 0.28)), bold=True),
+                        f"DZ{dock_idx_map[pos] + 1}",
                         pad_r.center,
-                        (216, 180, 254),
+                        (180, 255, 220),
                         anchor="center",
                     )
                 if tile_rect.collidepoint(mouse_pos):
-                    hovered_tip = f"Dock D{dock_idx_map[pos]} ({gx},{gy})"
+                    hovered_tip = f"Drop Zone DZ{dock_idx_map[pos] + 1} ({gx},{gy})"
 
-    # 2. Shelves with stock bars (avail = green, reserved = amber)
+    # 2. Colored Shelves with stock bars
     for shelf in wh.shelves:
         rx = int(ox + shelf.x * cell)
         ry = int(oy + shelf.y * cell)
         rw = int(ox + (shelf.x + 1) * cell) - rx
         rh = int(oy + (shelf.y + 1) * cell) - ry
-        s_rect = pygame.Rect(rx, ry, rw, rh).inflate(-2, -2)
+        s_rect = pygame.Rect(rx, ry, rw, rh).inflate(-3, -3)
         is_sel = shelf.pid == session.selected_sku
         is_hov = s_rect.collidepoint(mouse_pos)
 
-        pygame.draw.rect(surface, SHELF_BODY, s_rect, border_radius=5)
-        border_c = ACCENT_CYAN if is_sel else (TEXT_PRIMARY if is_hov else (82, 98, 120))
-        pygame.draw.rect(surface, border_c, s_rect, width=2 if (is_sel or is_hov) else 1, border_radius=5)
+        scol = sku_color(shelf.pid)
+        if shelf.avail + shelf.reserved == 0:
+            scol = shade_color(scol, 0.35)
+        pygame.draw.rect(surface, scol, s_rect, border_radius=5)
+        if is_sel or is_hov:
+            pygame.draw.rect(surface, (255, 255, 255), s_rect.inflate(3, 3), 2, border_radius=6)
 
-        # Stock level bar at bottom of shelf tile
-        bar_h = max(4, int(s_rect.height * 0.22))
+        dark_txt = sum(scol) > 380
+        tc = (15, 20, 30) if dark_txt else (255, 255, 255)
+
+        bar_h = max(3, int(s_rect.height * 0.14))
         bar_bg = pygame.Rect(s_rect.x + 3, s_rect.bottom - bar_h - 3, max(4, s_rect.width - 6), bar_h)
-        pygame.draw.rect(surface, BG_INPUT, bar_bg, border_radius=2)
+        pygame.draw.rect(surface, (0, 0, 0), bar_bg, border_radius=2)
         cap = max(1, shelf.capacity)
-        avail_w = int(bar_bg.width * (shelf.avail / cap))
-        res_w = int(bar_bg.width * (shelf.reserved / cap))
+        avail_w = int(bar_bg.width * ((shelf.avail + shelf.reserved) / cap))
         if avail_w > 0:
-            pygame.draw.rect(
-                surface, ACCENT_GREEN,
-                pygame.Rect(bar_bg.x, bar_bg.y, avail_w, bar_bg.height),
-                border_radius=2,
-            )
-        if res_w > 0:
-            pygame.draw.rect(
-                surface, ACCENT_AMBER,
-                pygame.Rect(bar_bg.x + avail_w, bar_bg.y, min(bar_bg.width - avail_w, res_w), bar_bg.height),
-                border_radius=2,
-            )
+            pygame.draw.rect(surface, tc, pygame.Rect(bar_bg.x, bar_bg.y, avail_w, bar_bg.height), border_radius=2)
 
         if cell >= 22:
             draw_text(
                 surface,
-                fonts.get(max(9, int(cell * 0.28)), bold=True, mono=True),
+                fonts.get(max(9, int(cell * 0.25)), bold=True),
                 f"S{shelf.id}",
-                (s_rect.centerx, s_rect.y + max(7, (s_rect.height - bar_h) // 2)),
-                TEXT_PRIMARY,
+                (s_rect.centerx, s_rect.y + max(6, int(s_rect.height * 0.28))),
+                tc,
                 anchor="center",
             )
+            if cell >= 30:
+                draw_text(
+                    surface,
+                    fonts.get(max(8, int(cell * 0.22))),
+                    f"{shelf.avail}/{shelf.capacity}",
+                    (s_rect.centerx, s_rect.y + int(s_rect.height * 0.58)),
+                    tc,
+                    anchor="center",
+                )
 
         if is_hov:
             hovered_sku = shelf.pid
@@ -1873,49 +2039,60 @@ def render_map_2d(
                 (int(ox + (px + 0.5) * cell), int(oy + (py + 0.5) * cell))
                 for px, py in rem
             ]
-            col = lerp_color(BG_APP, robot_color(r.id), 0.55)
-            pygame.draw.lines(surface, col, False, pts, max(2, int(cell * 0.08)))
+            col = sku_color(r.trip.pid)
+            pygame.draw.lines(surface, col, False, pts, max(2, int(cell * 0.07)))
 
-    # 5. Smoothly interpolated robots
+    # 5. Articulated smoothly interpolated robots + Request Badges
     alpha = session.tick_progress
+    now_t = time.monotonic()
     for r in wh.robots:
         ix = lerp(r.px, r.x, alpha)
         iy = lerp(r.py, r.y, alpha)
         cx = int(ox + (ix + 0.5) * cell)
         cy = int(oy + (iy + 0.5) * cell)
-        col = robot_color(r.id)
-        rad = max(5, int(cell * 0.34))
-
-        # Status ring during pick/drop waiting
         st = _robot_status_text(r)
-        if st in ("PICKING", "DROPPING"):
-            pulse_r = rad + 4 + int(2 * math.sin(time.monotonic() * 10.0))
-            pygame.draw.circle(
-                surface, ACCENT_AMBER if st == "PICKING" else ACCENT_GREEN,
-                (cx, cy), pulse_r, 2,
-            )
+        is_idle = r.trip is None
+        moving = (not session.paused) and ((r.x, r.y) != (r.px, r.py))
+        carry_col = sku_color(r.trip.pid) if (r.carrying > 0 and r.trip is not None) else None
 
-        pygame.draw.circle(surface, clamp_color(col, -45), (cx, cy), rad)
-        pygame.draw.circle(surface, col, (cx, cy), max(3, rad - 2))
-        pygame.draw.circle(surface, TEXT_PRIMARY, (cx, cy), rad, 1)
+        draw_robot_sprite(
+            surface,
+            fonts,
+            cx,
+            cy,
+            cell,
+            idle=is_idle,
+            fdx=float(r.x - r.px),
+            fdy=float(r.y - r.py),
+            carry_col=carry_col,
+            label=f"R{r.id}",
+            moving=moving,
+            phase=now_t * 14.0 + r.id * 1.3,
+        )
 
-        if r.carrying > 0:
-            box_s = max(4, int(rad * 0.72))
-            box_r = pygame.Rect(cx - box_s // 2, cy - rad - box_s // 2, box_s, box_s)
-            pygame.draw.rect(surface, ACCENT_AMBER, box_r, border_radius=2)
-            pygame.draw.rect(surface, BG_APP, box_r, 1, border_radius=2)
-
-        if cell >= 18:
+        # Request Badge above active robot
+        if r.trip is not None and cell >= 20:
+            bcol = sku_color(r.trip.pid)
+            dz_num = 1
+            if 0 <= r.trip.dropT < len(r.trip.path):
+                dp = r.trip.path[r.trip.dropT]
+                if dp in dock_idx_map:
+                    dz_num = dock_idx_map[dp] + 1
+            req_num = getattr(r.trip, "request_id", r.trip.id)
+            btxt = f"#{req_num} S{r.trip.pid}->DZ{dz_num}"
+            bf = fonts.get(9, bold=True)
+            bw = bf.size(btxt)[0] + 10
+            by = cy - int(cell * 0.52) - 14
+            br = pygame.Rect(cx - bw // 2, by, bw, 15)
+            pygame.draw.rect(surface, bcol, br, border_radius=7)
+            pygame.draw.rect(surface, (15, 20, 30), br, 1, border_radius=7)
             draw_text(
-                surface,
-                fonts.get(max(9, int(cell * 0.28)), bold=True, mono=True),
-                f"R{r.id}",
-                (cx, cy),
-                BG_APP,
+                surface, bf, btxt, br.center,
+                (15, 20, 30) if sum(bcol) > 380 else (255, 255, 255),
                 anchor="center",
             )
 
-        if math.hypot(mouse_pos[0] - cx, mouse_pos[1] - cy) <= rad + 4:
+        if math.hypot(mouse_pos[0] - cx, mouse_pos[1] - cy) <= max(12, cell * 0.45):
             hovered_tip = (
                 f"Robot R{r.id} ({r.x},{r.y}) | {st} | "
                 f"Carry {r.carrying} | CPU Rank {r.cpu_rank} C{r.cpu_thread}"
@@ -2442,95 +2619,102 @@ def render_simulation_view(
     pad = 12
     wh = session.wh
 
-    # 1. Top Toolbar
-    toolbar_r = pygame.Rect(pad, pad, w - 2 * pad, 48)
-    draw_panel(surface, toolbar_r, bg=BG_PANEL, border=BORDER_SUBTLE, radius=10)
+    # 1. Reference Top Header Bar (Title + Engine Pill + Setup/Reset + Tick)
+    toolbar_r = pygame.Rect(0, 0, w, 48)
+    pygame.draw.rect(surface, BG_PANEL, toolbar_r)
+    pygame.draw.line(surface, BORDER_SUBTLE, (0, 48), (w, 48), 1)
 
-    tx = toolbar_r.x + 12
-    ty = toolbar_r.y + 8
-    btn_h = 32
+    draw_text(surface, fonts.get(16, bold=True), "PARALLEL WAREHOUSE", (18, 14), TEXT_PRIMARY)
+    pill_w = min(280, max(170, int(w * 0.20)))
+    eng_pill = pygame.Rect(216, 11, pill_w, 26)
+    pygame.draw.rect(surface, BG_CARD, eng_pill, border_radius=13)
+    pygame.draw.rect(surface, BORDER_SUBTLE, eng_pill, 1, border_radius=13)
+    eng_lbl = f"{session.engine.backend_name} ({session._effective_ranks()}r x {session.cfg.omp_threads}t)"
+    draw_text_clipped(surface, fonts.get(12, bold=True), eng_lbl, eng_pill.inflate(-14, 0), ACCENT_CYAN, align="center")
 
-    ui_button(
-        surface, hits, fonts, pygame.Rect(tx, ty, 78, btn_h),
-        "< Setup", on_back_to_setup, mouse_pos, font_size=13,
-    )
-    tx += 86
+    tx = eng_pill.right + 14
+    ui_button(surface, hits, fonts, pygame.Rect(tx, 9, 74, 30), "< Setup", on_back_to_setup, mouse_pos, font_size=12)
+    tx += 82
+    ui_button(surface, hits, fonts, pygame.Rect(tx, 9, 64, 30), "Reset", on_reset_sim, mouse_pos, font_size=12)
+    tx += 72
 
-    ui_button(
-        surface, hits, fonts, pygame.Rect(tx, ty, 78, btn_h),
-        "Play" if session.paused else "Pause",
-        lambda: setattr(session, "paused", not session.paused),
-        mouse_pos, active=session.paused, accent=session.paused, font_size=13,
-    )
-    tx += 84
-
-    ui_button(
-        surface, hits, fonts, pygame.Rect(tx, ty, 58, btn_h),
-        "Step",
-        lambda: (setattr(session, "paused", True), session.advance_tick()),
-        mouse_pos, font_size=13,
-    )
-    tx += 66
-
-    ui_segmented(
-        surface, hits, fonts, pygame.Rect(tx, ty, 152, btn_h),
-        [("1x", 2.0), ("2x", 4.0), ("4x", 8.0), ("8x", 14.0)],
-        session.ticks_per_sec,
-        lambda v: setattr(session, "ticks_per_sec", float(v)),
-        mouse_pos, font_size=12, gap=4,
-    )
-    tx += 162
-
-    ui_segmented(
-        surface, hits, fonts, pygame.Rect(tx, ty, 92, btn_h),
-        [("2D", "2D"), ("3D", "3D")],
-        session.view_mode,
-        lambda v: setattr(session, "view_mode", str(v)),
-        mouse_pos, font_size=12, gap=4,
-    )
-    tx += 100
-
-    ui_button(
-        surface, hits, fonts, pygame.Rect(tx, ty, 66, btn_h),
-        "Paths",
-        lambda: setattr(session, "show_paths", not session.show_paths),
-        mouse_pos, active=session.show_paths, font_size=12,
-    )
-    tx += 74
-
-    ui_button(
-        surface, hits, fonts, pygame.Rect(tx, ty, 66, btn_h),
-        "Reset", on_reset_sim, mouse_pos, font_size=12,
-    )
-    tx += 76
-
-    # Right side of toolbar: live tick & DB badge
-    db_tag = f"DB Run #{session.logger.run_id}" if session.logger else "DB Off"
-    info_txt = (
-        f"Tick {wh.tick}  |  {wh.layout['W']}x{wh.layout['H']}  |  "
-        f"Busy {wh.busy_count()}/{len(wh.robots)}  |  {db_tag}"
-    )
-    if toolbar_r.right - tx > 120:
+    db_tag = f"DB #{session.logger.run_id}" if session.logger else "DB Off"
+    info_txt = f"Tick {wh.tick}  |  {wh.layout['W']}x{wh.layout['H']}  |  {db_tag}"
+    if w - tx > 120:
         draw_text_clipped(
             surface,
-            fonts.get(13, bold=True, mono=True),
+            fonts.get(12, bold=True, mono=True),
             info_txt,
-            pygame.Rect(tx + 6, toolbar_r.y, toolbar_r.right - tx - 18, toolbar_r.height),
-            ACCENT_CYAN,
+            pygame.Rect(tx + 6, 0, w - tx - 22, 48),
+            TEXT_MUTED,
             align="right",
         )
 
-    # 2. Bottom Benchmark Bar
-    bench_h = max(155, min(205, int(h * 0.24)))
-    bench_r = pygame.Rect(pad, h - pad - bench_h, w - 2 * pad, bench_h)
+    # 2. Layout: Right Sidebar (full height below header) + Left (Map + Benchmark + Control Bar)
+    sidebar_w = max(290, min(356, int(w * 0.27)))
+    left_w = w - 3 * pad - sidebar_w
+    side_r = pygame.Rect(pad + left_w + pad, 48 + 10, sidebar_w, h - 48 - 10 - pad)
+
+    ctrl_h = 44
+    ctrl_r = pygame.Rect(pad, h - pad - ctrl_h, left_w, ctrl_h)
+    bench_h = max(132, min(168, int(h * 0.21)))
+    bench_r = pygame.Rect(pad, ctrl_r.top - 8 - bench_h, left_w, bench_h)
+    mid_top = 48 + 10
+    mid_h = max(200, bench_r.top - mid_top - 8)
+    map_r = pygame.Rect(pad, mid_top, left_w, mid_h)
+
     render_bottom_benchmark_bar(surface, session, cpu_mon, fonts, bench_r)
 
-    # 3. Middle Workspace (Map Viewport + Right Sidebar)
-    mid_top = toolbar_r.bottom + 10
-    mid_h = max(220, bench_r.top - mid_top - 10)
-    sidebar_w = max(290, min(360, int(w * 0.27)))
-    map_r = pygame.Rect(pad, mid_top, w - 3 * pad - sidebar_w, mid_h)
-    side_r = pygame.Rect(map_r.right + pad, mid_top, sidebar_w, mid_h)
+    # Bottom Control Bar (Pause, Step, 2D/3D, Paths, Speed, Robot Count)
+    draw_panel(surface, ctrl_r, bg=BG_PANEL, border=BORDER_SUBTLE, radius=10)
+    cx = ctrl_r.x + 10
+    cy = ctrl_r.y + 7
+    bh = 30
+    ui_button(
+        surface, hits, fonts, pygame.Rect(cx, cy, 68, bh),
+        "Play" if session.paused else "Pause",
+        lambda: setattr(session, "paused", not session.paused),
+        mouse_pos, active=session.paused, accent=session.paused, font_size=12,
+    )
+    cx += 74
+    ui_button(
+        surface, hits, fonts, pygame.Rect(cx, cy, 52, bh),
+        "Step",
+        lambda: (setattr(session, "paused", True), session.advance_tick()),
+        mouse_pos, font_size=12,
+    )
+    cx += 58
+    ui_segmented(
+        surface, hits, fonts, pygame.Rect(cx, cy, 84, bh),
+        [("2D", "2D"), ("3D", "3D")],
+        session.view_mode,
+        lambda v: setattr(session, "view_mode", str(v)),
+        mouse_pos, font_size=11, gap=4,
+    )
+    cx += 90
+    ui_button(
+        surface, hits, fonts, pygame.Rect(cx, cy, 58, bh),
+        "Paths",
+        lambda: setattr(session, "show_paths", not session.show_paths),
+        mouse_pos, active=session.show_paths, font_size=11,
+    )
+    cx += 64
+    ui_segmented(
+        surface, hits, fonts, pygame.Rect(cx, cy, 144, bh),
+        [("1x", 2.0), ("2x", 4.0), ("4x", 8.0), ("8x", 14.0)],
+        session.ticks_per_sec,
+        lambda v: setattr(session, "ticks_per_sec", float(v)),
+        mouse_pos, font_size=11, gap=3,
+    )
+    cx += 152
+    if ctrl_r.right - cx > 100:
+        busy = wh.busy_count()
+        stat_txt = f"Robots: {len(wh.robots)} (Busy {busy} / Idle {len(wh.robots) - busy})"
+        draw_text_clipped(
+            surface, fonts.get(12, bold=True), stat_txt,
+            pygame.Rect(cx, ctrl_r.y, ctrl_r.right - cx - 12, ctrl_r.height),
+            TEXT_PRIMARY, align="right",
+        )
 
     draw_panel(surface, map_r, bg=BG_PANEL, border=BORDER_SUBTLE, radius=10)
     prev_clip = surface.get_clip()
