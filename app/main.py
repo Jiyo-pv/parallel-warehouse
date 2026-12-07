@@ -2472,8 +2472,11 @@ def render_bottom_benchmark_bar(
         thread_utils: list[float] = []
         for t_idx in range(n_threads):
             r_list = assigned_map.get((rank_id, t_idx), [])
-            pulse = session.active_thread_activity.get((rank_id, t_idx), 0.0)
-            sim_load = min(100.0, len(r_list) * 42.0 + pulse * 48.0)
+            if r_list:
+                pulse = session.active_thread_activity.get((rank_id, t_idx), 0.0)
+                sim_load = min(100.0, len(r_list) * 42.0 + pulse * 48.0)
+            else:
+                sim_load = 0.0
             thread_utils.append(max(0.0, min(100.0, sim_load)))
 
         avg_util = sum(thread_utils) / max(1, len(thread_utils))
@@ -2512,7 +2515,7 @@ def render_bottom_benchmark_bar(
             tr = pygame.Rect(tx, ty, tile_w, tile_h)
             util = thread_utils[t_idx]
             r_list = assigned_map.get((rank_id, t_idx), [])
-            is_busy = len(r_list) > 0 or session.active_thread_activity.get((rank_id, t_idx), 0.0) > 0.1
+            is_busy = len(r_list) > 0
 
             draw_panel(
                 surface,
