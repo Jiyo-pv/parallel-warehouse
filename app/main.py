@@ -587,7 +587,7 @@ class SimConfig:
     mpi_ranks: int = 1
     omp_threads: int = min(4, os.cpu_count() or 1)
     omp_schedule: str = "static"
-    auto_seed_burst: bool = True
+    auto_seed_burst: bool = False
     seed_orders_count: int = 6
     remote_workers: list[dict[str, Any]] = field(default_factory=list)
 
@@ -929,19 +929,19 @@ class SimSession:
 class CompareConfig:
     """User-customizable test parameters for Serial vs Parallel comparison."""
 
-    n_shelves: int = 24
-    n_robots: int = 8
+    n_shelves: int = 192
+    n_robots: int = 16
     shelf_cap: int = 20
     carry_cap: int = 1
     pick_ticks: int = 2
     drop_ticks: int = 2
-    n_orders: int = 12
+    n_orders: int = 48
     seed: int = 42
     parallel_mode: str = "omp"   # "omp" | "mpi"
     mpi_ranks: int = 1
-    omp_threads: int = max(2, min(8, os.cpu_count() or 4))
+    omp_threads: int = max(2, min(16, os.cpu_count() or 8))
     omp_schedule: str = "static"
-    race_mode: bool = False      # False: synchronized ticks, True: max-speed race
+    race_mode: bool = True       # False: synchronized ticks, True: max-speed race
 
 
 def generate_deterministic_orders(
@@ -1360,11 +1360,11 @@ class SetupScreen:
             hits,
             fonts,
             pygame.Rect(cx, y, cw, 30),
-            [("12 Shelves", 12), ("24 Shelves", 24), ("48 Shelves", 48)],
+            [("12 Sh", 12), ("24 Sh", 24), ("48 Sh", 48), ("96 Sh", 96), ("192 Sh", 192)],
             self.cfg.n_shelves,
             lambda v: setattr(self.cfg, "n_shelves", int(v)),
             mouse_pos,
-            font_size=12,
+            font_size=11,
         )
         y += 38
 
@@ -1686,10 +1686,11 @@ class CompareSetupScreen:
         y += 22
         ui_segmented(
             surface, hits, fonts, pygame.Rect(cx, y, cw, 34),
-            [("12 Shelves", 12), ("24 Shelves", 24), ("48 Shelves", 48)],
+            [("12", 12), ("24", 24), ("48", 48), ("96", 96), ("192", 192)],
             self.ccfg.n_shelves,
             lambda v: setattr(self.ccfg, "n_shelves", int(v)),
             mouse_pos,
+            font_size=12,
         )
         y += 46
 
@@ -1708,8 +1709,8 @@ class CompareSetupScreen:
             surface, hits, fonts, pygame.Rect(cx, y, cw, row_h),
             "Test Orders (Burst)", str(self.ccfg.n_orders),
             lambda: setattr(self.ccfg, "n_orders", max(2, self.ccfg.n_orders - 2)),
-            lambda: setattr(self.ccfg, "n_orders", min(40, self.ccfg.n_orders + 2)),
-            mouse_pos, can_dec=self.ccfg.n_orders > 2, can_inc=self.ccfg.n_orders < 40,
+            lambda: setattr(self.ccfg, "n_orders", min(80, self.ccfg.n_orders + 2)),
+            mouse_pos, can_dec=self.ccfg.n_orders > 2, can_inc=self.ccfg.n_orders < 80,
         )
         y += row_h + step_gap
 
@@ -2467,20 +2468,13 @@ def render_bottom_benchmark_bar(
         n_threads = max(1, int(node["threads"]))
         rank_id = int(node["rank"])
 
-        # Compute per-thread utilization %
+        # Compute per-thread utilization % (application simulation load only)
         thread_utils: list[float] = []
         for t_idx in range(n_threads):
-            os_util = (
-                local_cores[t_idx % len(local_cores)]
-                if node["is_local"] and local_cores
-                else 0.0
-            )
             r_list = assigned_map.get((rank_id, t_idx), [])
             pulse = session.active_thread_activity.get((rank_id, t_idx), 0.0)
             sim_load = min(100.0, len(r_list) * 42.0 + pulse * 48.0)
-            # Blend OS core reading with active simulation worker duty cycle
-            util = max(os_util, sim_load) if node["is_local"] else sim_load
-            thread_utils.append(max(0.0, min(100.0, util)))
+            thread_utils.append(max(0.0, min(100.0, sim_load)))
 
         avg_util = sum(thread_utils) / max(1, len(thread_utils))
         draw_text_clipped(
@@ -3432,6 +3426,7 @@ def _run_smoke_test(cfg: SimConfig) -> int:
 
     with tempfile.TemporaryDirectory() as tmpdir:
         session = SimSession(cfg, db_path=Path(tmpdir) / "smoke.db")
+        session.submit_burst(cfg.seed_orders_count)
         try:
             for view in ("2D", "3D"):
                 session.view_mode = view
@@ -3479,13 +3474,10 @@ def main(argv: list[str] | None = None) -> int:
 
     setup_screen = SetupScreen(cfg)
     ccfg = CompareConfig(
-        n_shelves=cfg.n_shelves,
-        n_robots=max(2, cfg.n_robots),
         shelf_cap=cfg.shelf_cap,
         carry_cap=cfg.carry_cap,
         pick_ticks=cfg.pick_ticks,
         drop_ticks=cfg.drop_ticks,
-        omp_threads=max(2, cfg.omp_threads),
         omp_schedule=cfg.omp_schedule,
     )
     compare_setup_screen = CompareSetupScreen(ccfg)
@@ -3517,8 +3509,6 @@ def main(argv: list[str] | None = None) -> int:
         if cmp_session is not None:
             cmp_session.close()
             cmp_session = None
-        ccfg.n_shelves = cfg.n_shelves
-        ccfg.n_robots = max(2, cfg.n_robots)
         ccfg.shelf_cap = cfg.shelf_cap
         ccfg.carry_cap = cfg.carry_cap
         ccfg.pick_ticks = cfg.pick_ticks

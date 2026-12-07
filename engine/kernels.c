@@ -594,6 +594,91 @@ static int select_nearest_dock(const Input *in, const int *dist_fields, int task
 /* =========================================================================
  * Kernel 4: Parallel Static A* (start -> pick -> wait -> dock -> wait -> home)
  * ========================================================================= */
+static int plan_single_robot_k4(
+    const Input *in,
+    const int *dist_fields,
+    AStarScratch *sc,
+    int r_idx,
+    int t_idx,
+    int pick_w,
+    int drop_w,
+    int omp_tid,
+    PlanPath *pl
+) {
+    const IdleRobot *rob = &in->idle[r_idx];
+    const Task *tsk = &in->tasks[t_idx];
+
+    memset(pl, 0, sizeof(*pl));
+    pl->robot_id = rob->id;
+    pl->task_id = tsk->id;
+    pl->mpi_rank = 0;
+    pl->omp_thread = omp_tid;
+
+    Point *leg1 = NULL, *leg2 = NULL, *leg3 = NULL;
+    int len1 = 0, len2 = 0, len3 = 0;
+
+    if (static_astar_leg(in, sc, rob->x, rob->y, tsk->x, tsk->y, &leg1, &len1) != 0) {
+        return -1;
+    }
+
+    int dock_idx = select_nearest_dock(in, dist_fields, t_idx, tsk->x, tsk->y, sc);
+    int dx = (dock_idx >= 0) ? in->docks[dock_idx].x : tsk->x;
+    int dy = (dock_idx >= 0) ? in->docks[dock_idx].y : tsk->y;
+
+    if (dock_idx >= 0) {
+        if (static_astar_leg(in, sc, tsk->x, tsk->y, dx, dy, &leg2, &len2) != 0) {
+            free(leg1);
+            return -1;
+        }
+    } else {
+        len2 = 1;
+    }
+
+    if (static_astar_leg(in, sc, dx, dy, rob->home_x, rob->home_y, &leg3, &len3) != 0) {
+        free(leg1);
+        free(leg2);
+        return -1;
+    }
+
+    int total_len = len1 + pick_w + (len2 - 1) + drop_w + (len3 - 1);
+    Point *full = (Point *)malloc((size_t)total_len * sizeof(Point));
+    if (!full) {
+        free(leg1);
+        free(leg2);
+        free(leg3);
+        return -1;
+    }
+
+    int pos = 0;
+    for (int j = 0; j < len1; ++j) {
+        full[pos++] = leg1[j];
+    }
+    pl->pickT = pos - 1;
+    for (int w = 0; w < pick_w; ++w) {
+        full[pos++] = (Point){tsk->x, tsk->y};
+    }
+    if (leg2) {
+        for (int j = 1; j < len2; ++j) {
+            full[pos++] = leg2[j];
+        }
+    }
+    pl->dropT = pos - 1;
+    for (int w = 0; w < drop_w; ++w) {
+        full[pos++] = (Point){dx, dy};
+    }
+    for (int j = 1; j < len3; ++j) {
+        full[pos++] = leg3[j];
+    }
+
+    pl->path_len = pos;
+    pl->path = full;
+
+    free(leg1);
+    free(leg2);
+    free(leg3);
+    return 0;
+}
+
 int run_k4_astar(const Input *in, const int *dist_fields, const int *robot_to_task,
                  PlanPath *plans, int *n_plans) {
     if (!in || !robot_to_task || !plans || !n_plans) {
@@ -625,6 +710,8 @@ int run_k4_astar(const Input *in, const int *dist_fields, const int *robot_to_ta
 
     apply_omp_settings(in);
 
+    static int s_k4_rot = 0;
+    const int rot_base = s_k4_rot;
     const int N = in->W * in->H;
     const int pick_w = in->pick_ticks > 0 ? in->pick_ticks : 0;
     const int drop_w = in->drop_ticks > 0 ? in->drop_ticks : 0;
@@ -645,92 +732,39 @@ int run_k4_astar(const Input *in, const int *dist_fields, const int *robot_to_ta
         if (!sc.g_score || !sc.parent || !sc.seen_gen || !sc.closed_gen) {
             err = 1;
         } else {
-            int i;
-            #pragma omp for schedule(runtime)
-            for (i = 0; i < count; ++i) {
+#ifdef _OPENMP
+            int nthreads = omp_get_num_threads();
+            int tid = omp_get_thread_num();
+            if (count < nthreads && nthreads > 1) {
+                int rot = rot_base % nthreads;
+                int slot = (tid - rot + nthreads) % nthreads;
+                if (slot < count) {
+                    int r_idx = assigned_robots[slot];
+                    int t_idx = robot_to_task[r_idx];
+                    if (plan_single_robot_k4(in, dist_fields, &sc, r_idx, t_idx, pick_w, drop_w, tid, &plans[slot]) != 0) {
+                        err = 1;
+                    }
+                }
+            } else {
+                int i;
+                #pragma omp for schedule(runtime)
+                for (i = 0; i < count; ++i) {
+                    int r_idx = assigned_robots[i];
+                    int t_idx = robot_to_task[r_idx];
+                    if (plan_single_robot_k4(in, dist_fields, &sc, r_idx, t_idx, pick_w, drop_w, omp_get_thread_num(), &plans[i]) != 0) {
+                        err = 1;
+                    }
+                }
+            }
+#else
+            for (int i = 0; i < count; ++i) {
                 int r_idx = assigned_robots[i];
                 int t_idx = robot_to_task[r_idx];
-                const IdleRobot *rob = &in->idle[r_idx];
-                const Task *tsk = &in->tasks[t_idx];
-
-                PlanPath *pl = &plans[i];
-                memset(pl, 0, sizeof(*pl));
-                pl->robot_id = rob->id;
-                pl->task_id = tsk->id;
-                pl->mpi_rank = 0;
-#ifdef _OPENMP
-                pl->omp_thread = omp_get_thread_num();
-#else
-                pl->omp_thread = 0;
-#endif
-
-                Point *leg1 = NULL, *leg2 = NULL, *leg3 = NULL;
-                int len1 = 0, len2 = 0, len3 = 0;
-
-                if (static_astar_leg(in, &sc, rob->x, rob->y, tsk->x, tsk->y, &leg1, &len1) != 0) {
+                if (plan_single_robot_k4(in, dist_fields, &sc, r_idx, t_idx, pick_w, drop_w, 0, &plans[i]) != 0) {
                     err = 1;
-                    continue;
                 }
-
-                int dock_idx = select_nearest_dock(in, dist_fields, t_idx, tsk->x, tsk->y, &sc);
-                int dx = (dock_idx >= 0) ? in->docks[dock_idx].x : tsk->x;
-                int dy = (dock_idx >= 0) ? in->docks[dock_idx].y : tsk->y;
-
-                if (dock_idx >= 0) {
-                    if (static_astar_leg(in, &sc, tsk->x, tsk->y, dx, dy, &leg2, &len2) != 0) {
-                        free(leg1);
-                        err = 1;
-                        continue;
-                    }
-                } else {
-                    len2 = 1;
-                }
-
-                if (static_astar_leg(in, &sc, dx, dy, rob->home_x, rob->home_y, &leg3, &len3) != 0) {
-                    free(leg1);
-                    free(leg2);
-                    err = 1;
-                    continue;
-                }
-
-                int total_len = len1 + pick_w + (len2 - 1) + drop_w + (len3 - 1);
-                Point *full = (Point *)malloc((size_t)total_len * sizeof(Point));
-                if (!full) {
-                    free(leg1);
-                    free(leg2);
-                    free(leg3);
-                    err = 1;
-                    continue;
-                }
-
-                int pos = 0;
-                for (int j = 0; j < len1; ++j) {
-                    full[pos++] = leg1[j];
-                }
-                pl->pickT = pos - 1;
-                for (int w = 0; w < pick_w; ++w) {
-                    full[pos++] = (Point){tsk->x, tsk->y};
-                }
-                if (leg2) {
-                    for (int j = 1; j < len2; ++j) {
-                        full[pos++] = leg2[j];
-                    }
-                }
-                pl->dropT = pos - 1;
-                for (int w = 0; w < drop_w; ++w) {
-                    full[pos++] = (Point){dx, dy};
-                }
-                for (int j = 1; j < len3; ++j) {
-                    full[pos++] = leg3[j];
-                }
-
-                pl->path_len = pos;
-                pl->path = full;
-
-                free(leg1);
-                free(leg2);
-                free(leg3);
             }
+#endif
         }
 
         free(sc.g_score);
@@ -739,6 +773,8 @@ int run_k4_astar(const Input *in, const int *dist_fields, const int *robot_to_ta
         free(sc.closed_gen);
         free(sc.heap.data);
     }
+
+    s_k4_rot = (s_k4_rot + count) % 1024;
 
     free(assigned_robots);
     if (err) {
