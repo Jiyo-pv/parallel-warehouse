@@ -204,7 +204,26 @@ class PyEngine:
         grid = data["grid"]
         docks = data["docks"]
         idle = data["idle"]
+        busy = data["busy"]
         tasks = data["tasks"]
+        pick_ticks = data["pick_ticks"]
+        drop_ticks = data["drop_ticks"]
+
+        if not idle or not tasks or not docks:
+            total_ms = (time.perf_counter() - t0) * 1000.0
+            return {
+                "timing": {
+                    "k1": 0.0,
+                    "k3": 0.0,
+                    "k4": 0.0,
+                    "total": total_ms,
+                    "ranks": 1,
+                    "threads": 1,
+                    "rounds": 0,
+                },
+                "assign": [],
+                "workers": {},
+            }
 
         t_k1_0 = time.perf_counter()
         task_dists = {tid: self._bfs(grid, w, h, (ax, ay)) for tid, ax, ay in tasks}
@@ -229,26 +248,149 @@ class PyEngine:
         k3_ms = (time.perf_counter() - t_k3_0) * 1000.0
 
         t_k4_0 = time.perf_counter()
+        occ_time: dict[int, dict[tuple[int, int], int]] = {}
+        hold_after: dict[int, tuple[int, tuple[int, int]]] = {}
+
+        def reserve_path(tag: int, path: list[tuple[int, int]]) -> None:
+            for t_idx_cell, cell in enumerate(path):
+                occ_time.setdefault(t_idx_cell, {})[cell] = tag
+            if path:
+                hold_after[tag] = (len(path), path[-1])
+
+        tag_counter = 1
+        for _, b_path in busy:
+            if b_path:
+                reserve_path(tag_counter, b_path)
+                tag_counter += 1
+
+        for r_idx, (_, rx, ry, _, _) in enumerate(idle):
+            if r_idx not in used_r:
+                hold_after[tag_counter] = (0, (rx, ry))
+                tag_counter += 1
+
+        def occupant_at(t_step: int, cell: tuple[int, int]) -> int | None:
+            occ = occ_time.get(t_step)
+            if occ and cell in occ:
+                return occ[cell]
+            for tag, (t_from, h_cell) in hold_after.items():
+                if t_step >= t_from and cell == h_cell:
+                    return tag
+            return None
+
+        def cell_free_for_wait(cell: tuple[int, int], t_start: int, wait_n: int) -> bool:
+            for off in range(wait_n + 1):
+                if occupant_at(t_start + off, cell) is not None:
+                    return False
+            return True
+
+        def st_astar(
+            start: tuple[int, int],
+            t_start: int,
+            goal: tuple[int, int],
+            wait_ticks: int,
+            hold_forever: bool = False,
+            max_t: int = 300,
+        ) -> list[tuple[int, int]] | None:
+            pq: list[tuple[int, int, int, int, int]] = []
+            h0 = abs(start[0] - goal[0]) + abs(start[1] - goal[1])
+            heapq.heappush(pq, (h0, 0, t_start, start[0], start[1]))
+            parent: dict[tuple[int, int, int], tuple[int, int, int] | None] = {
+                (t_start, start[0], start[1]): None
+            }
+            best_g: dict[tuple[int, int, int], int] = {(t_start, start[0], start[1]): 0}
+
+            goal_state: tuple[int, int, int] | None = None
+            while pq:
+                _, g, t_cur, cx, cy = heapq.heappop(pq)
+                state = (t_cur, cx, cy)
+                if g > best_g.get(state, 10**9):
+                    continue
+                if (cx, cy) == goal and cell_free_for_wait(goal, t_cur, wait_ticks):
+                    if not hold_forever:
+                        goal_state = state
+                        break
+                    future_busy = any(
+                        ft >= t_cur and goal in occ for ft, occ in occ_time.items()
+                    )
+                    if not future_busy:
+                        goal_state = state
+                        break
+                if t_cur + 1 >= max_t:
+                    continue
+
+                nt = t_cur + 1
+                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (0, 0)):
+                    nx, ny = cx + dx, cy + dy
+                    if not (0 <= nx < w and 0 <= ny < h) or grid[ny][nx] == "#":
+                        continue
+                    if occupant_at(nt, (nx, ny)) is not None:
+                        continue
+                    if (nx, ny) != (cx, cy):
+                        a_at_next = occupant_at(t_cur, (nx, ny))
+                        if a_at_next is not None and occupant_at(nt, (cx, cy)) == a_at_next:
+                            continue
+                    nstate = (nt, nx, ny)
+                    ng = g + 1
+                    if ng < best_g.get(nstate, 10**9):
+                        best_g[nstate] = ng
+                        parent[nstate] = state
+                        nh = abs(nx - goal[0]) + abs(ny - goal[1])
+                        heapq.heappush(pq, (ng + nh, ng, nt, nx, ny))
+
+            if goal_state is None:
+                return None
+            rev: list[tuple[int, int]] = []
+            cur: tuple[int, int, int] | None = goal_state
+            while cur is not None:
+                rev.append((cur[1], cur[2]))
+                cur = parent[cur]
+            rev.reverse()
+            return rev
+
         assign: list[tuple[int, int, int, int, list[tuple[int, int]]]] = []
         workers: dict[int, tuple[int, int]] = {}
+        rounds = 1
         for r_idx, t_idx in matches:
             rid, rx, ry, hx, hy = idle[r_idx]
             tid, ax, ay = tasks[t_idx]
-            leg1 = self._astar(grid, w, h, (rx, ry), (ax, ay))
-            if not leg1:
+            df = task_dists[tid]
+            sorted_docks = sorted(docks, key=lambda d: df.get(d, 10**9))
+
+            leg1 = st_astar((rx, ry), 0, (ax, ay), pick_ticks)
+            if leg1 is None:
+                rounds += 1
                 continue
-            dock = min(
-                docks,
-                key=lambda d: abs(d[0] - ax) + abs(d[1] - ay),
-                default=(rx, ry),
+
+            pick_t = len(leg1) - 1
+            t_after_pick = pick_t + pick_ticks
+
+            chosen_dock = None
+            leg2 = None
+            for dock in sorted_docks:
+                leg2 = st_astar((ax, ay), t_after_pick, dock, drop_ticks)
+                if leg2 is not None:
+                    chosen_dock = dock
+                    break
+            if leg2 is None or chosen_dock is None:
+                rounds += 1
+                continue
+
+            drop_t = t_after_pick + (len(leg2) - 1)
+            t_after_drop = drop_t + drop_ticks
+            leg3 = st_astar(chosen_dock, t_after_drop, (hx, hy), 0, hold_forever=True)
+            if leg3 is None:
+                rounds += 1
+                continue
+
+            full_path = (
+                list(leg1)
+                + [(ax, ay)] * pick_ticks
+                + list(leg2[1:])
+                + [chosen_dock] * drop_ticks
+                + list(leg3[1:])
             )
-            leg2 = self._astar(grid, w, h, (ax, ay), dock)
-            leg3 = self._astar(grid, w, h, dock, (hx, hy))
-            if not leg2 or not leg3:
-                continue
-            pick_t = max(0, len(leg1) - 1)
-            drop_t = pick_t + data["pick_ticks"] + max(0, len(leg2) - 1)
-            full_path = leg1 + leg2[1:] + leg3[1:]
+            reserve_path(tag_counter, full_path)
+            tag_counter += 1
             assign.append((rid, tid, pick_t, drop_t, full_path))
             workers[rid] = (0, 0)
         k4_ms = (time.perf_counter() - t_k4_0) * 1000.0
@@ -262,7 +404,7 @@ class PyEngine:
                 "total": total_ms,
                 "ranks": 1,
                 "threads": 1,
-                "rounds": 1,
+                "rounds": rounds,
             },
             "assign": assign,
             "workers": workers,
