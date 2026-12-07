@@ -506,7 +506,13 @@ class PulseEffect:
 class SimSession:
     """Holds live ``Warehouse``, ``EngineClient``, ``RunLogger``, and visual state."""
 
-    def __init__(self, cfg: SimConfig, db_path: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        cfg: SimConfig,
+        db_path: Path | str | None = None,
+        seed_orders: list[tuple[int, int]] | None = None,
+        enable_db: bool = True,
+    ) -> None:
         self.cfg = cfg
         self.wh = Warehouse(
             n_shelves=cfg.n_shelves,
@@ -528,17 +534,18 @@ class SimSession:
 
         self.logger: db.RunLogger | None = None
         self.db_error = ""
-        try:
-            self.logger = db.RunLogger(
-                self.wh,
-                execution_mode=map_execution_mode_name(self.engine.backend_name),
-                mpi_ranks=self._effective_ranks(),
-                omp_threads=cfg.omp_threads,
-                omp_schedule=cfg.omp_schedule,
-                db_path=db_path,
-            )
-        except Exception as exc:
-            self.db_error = str(exc)
+        if enable_db:
+            try:
+                self.logger = db.RunLogger(
+                    self.wh,
+                    execution_mode=map_execution_mode_name(self.engine.backend_name),
+                    mpi_ranks=self._effective_ranks(),
+                    omp_threads=cfg.omp_threads,
+                    omp_schedule=cfg.omp_schedule,
+                    db_path=db_path,
+                )
+            except Exception as exc:
+                self.db_error = str(exc)
 
         self.paused = False
         self.ticks_per_sec = 4.0
@@ -556,12 +563,37 @@ class SimSession:
         self.last_robot_worker: dict[int, tuple[int, int]] = {}
         self.start_wall = time.monotonic()
 
+        # Cumulative metrics for live telemetry and Serial-vs-Parallel comparison
+        self.cum_k1_ms = 0.0
+        self.cum_k3_ms = 0.0
+        self.cum_k4_ms = 0.0
+        self.cum_total_ms = 0.0
+        self.peak_total_ms = 0.0
+        self.plan_calls = 0
+        self.total_robot_steps = 0
+        self.finished = False
+        self.finish_wall: float | None = None
+        self.finish_tick: int | None = None
+
         self.status_message = f"Backend: {self.engine.backend_name}"
         self.status_color = ACCENT_CYAN
         self.status_until = time.monotonic() + 3.5
 
-        if cfg.auto_seed_burst:
+        if seed_orders is not None:
+            for pid, qty in seed_orders:
+                self.wh.submit_request(pid, qty)
+        elif cfg.auto_seed_burst:
             self.submit_burst(cfg.seed_orders_count)
+
+    def is_done(self) -> bool:
+        """Return True when all submitted requests are finished and robots are idle."""
+        if not self.wh.requests:
+            return False
+        return (
+            not self.wh.pending
+            and self.wh.busy_count() == 0
+            and all(r.is_completed or r.is_rejected for r in self.wh.requests)
+        )
 
     def _effective_ranks(self) -> int:
         if self.engine.backend_name == "cluster":
@@ -630,12 +662,22 @@ class SimSession:
                 )
 
             timing = res.get("timing", {})
+            k1_v = float(timing.get("k1", 0.0))
+            k3_v = float(timing.get("k3", 0.0))
+            k4_v = float(timing.get("k4", 0.0))
+            tot_v = float(timing.get("total", 0.0))
+            self.cum_k1_ms += k1_v
+            self.cum_k3_ms += k3_v
+            self.cum_k4_ms += k4_v
+            self.cum_total_ms += tot_v
+            self.peak_total_ms = max(self.peak_total_ms, tot_v)
+            self.plan_calls += 1
             self.timing_history.append(
                 {
-                    "k1": float(timing.get("k1", 0.0)),
-                    "k3": float(timing.get("k3", 0.0)),
-                    "k4": float(timing.get("k4", 0.0)),
-                    "total": float(timing.get("total", 0.0)),
+                    "k1": k1_v,
+                    "k3": k3_v,
+                    "k4": k4_v,
+                    "total": tot_v,
                 }
             )
             workers = res.get("workers", {}) or {}
@@ -653,6 +695,14 @@ class SimSession:
 
         self.wh.step()
         self.tick_progress = 0.0
+        for r in self.wh.robots:
+            if (r.x, r.y) != (r.px, r.py):
+                self.total_robot_steps += 1
+
+        if not self.finished and self.is_done():
+            self.finished = True
+            self.finish_wall = time.monotonic() - self.start_wall
+            self.finish_tick = self.wh.tick
 
         for r in self.wh.robots:
             trip = r.trip
@@ -753,6 +803,191 @@ class SimSession:
         self.fallback_py.close()
 
 
+@dataclass
+class CompareConfig:
+    """User-customizable test parameters for Serial vs Parallel comparison."""
+
+    n_shelves: int = 24
+    n_robots: int = 8
+    shelf_cap: int = 20
+    carry_cap: int = 1
+    pick_ticks: int = 2
+    drop_ticks: int = 2
+    n_orders: int = 12
+    seed: int = 42
+    parallel_mode: str = "omp"   # "omp" | "mpi"
+    mpi_ranks: int = 1
+    omp_threads: int = max(2, min(8, os.cpu_count() or 4))
+    omp_schedule: str = "static"
+    race_mode: bool = False      # False: synchronized ticks, True: max-speed race
+
+
+def generate_deterministic_orders(
+    n_shelves: int,
+    n_robots: int,
+    carry_cap: int,
+    shelf_cap: int,
+    n_orders: int,
+    seed: int,
+) -> list[tuple[int, int]]:
+    """Generate a deterministic list of valid ``(pid, qty)`` orders for fair comparison."""
+    probe = Warehouse(
+        n_shelves=n_shelves,
+        n_robots=n_robots,
+        carry_cap=carry_cap,
+        shelf_cap=shelf_cap,
+    )
+    rng = random.Random(seed)
+    orders: list[tuple[int, int]] = []
+    for _ in range(n_orders):
+        avail = [pid for pid in probe.products if probe.available_stock(pid) > 0]
+        if not avail:
+            break
+        pid = rng.choice(avail)
+        max_av = probe.available_stock(pid)
+        qty = min(max_av, rng.randint(1, max(1, min(3, max_av))))
+        req = probe.submit_request(pid, qty)
+        if not req.is_rejected:
+            orders.append((pid, qty))
+    return orders
+
+
+class CompareSession:
+    """Runs Serial and Parallel simulations side-by-side on the exact same workload."""
+
+    def __init__(self, ccfg: CompareConfig) -> None:
+        self.ccfg = ccfg
+        self.orders = generate_deterministic_orders(
+            n_shelves=ccfg.n_shelves,
+            n_robots=ccfg.n_robots,
+            carry_cap=ccfg.carry_cap,
+            shelf_cap=ccfg.shelf_cap,
+            n_orders=ccfg.n_orders,
+            seed=ccfg.seed,
+        )
+
+        serial_cfg = SimConfig(
+            n_shelves=ccfg.n_shelves,
+            n_robots=ccfg.n_robots,
+            shelf_cap=ccfg.shelf_cap,
+            carry_cap=ccfg.carry_cap,
+            pick_ticks=ccfg.pick_ticks,
+            drop_ticks=ccfg.drop_ticks,
+            cluster_mode="single",
+            engine_mode="serial",
+            mpi_ranks=1,
+            omp_threads=1,
+            omp_schedule="static",
+            auto_seed_burst=False,
+        )
+        parallel_cfg = SimConfig(
+            n_shelves=ccfg.n_shelves,
+            n_robots=ccfg.n_robots,
+            shelf_cap=ccfg.shelf_cap,
+            carry_cap=ccfg.carry_cap,
+            pick_ticks=ccfg.pick_ticks,
+            drop_ticks=ccfg.drop_ticks,
+            cluster_mode="single",
+            engine_mode=ccfg.parallel_mode,
+            mpi_ranks=ccfg.mpi_ranks if ccfg.parallel_mode == "mpi" else 1,
+            omp_threads=ccfg.omp_threads,
+            omp_schedule=ccfg.omp_schedule,
+            auto_seed_burst=False,
+        )
+
+        self.serial = SimSession(serial_cfg, seed_orders=self.orders, enable_db=False)
+        self.parallel = SimSession(parallel_cfg, seed_orders=self.orders, enable_db=False)
+
+        self.paused = False
+        self.ticks_per_sec = 4.0
+        self.view_mode = "2D"
+        self.show_paths = True
+        self.iso_zoom = 1.0
+        self.iso_pan = [0.0, 0.0]
+
+        self.both_done = False
+        self.show_summary = False
+        self._summary_triggered = False
+
+    def sync_visual_settings(self) -> None:
+        for sess in (self.serial, self.parallel):
+            sess.view_mode = self.view_mode
+            sess.show_paths = self.show_paths
+            sess.iso_zoom = self.iso_zoom
+            sess.iso_pan[0] = self.iso_pan[0]
+            sess.iso_pan[1] = self.iso_pan[1]
+            sess.ticks_per_sec = self.ticks_per_sec
+
+    def step_once(self) -> None:
+        self.paused = True
+        if not self.serial.finished:
+            self.serial.advance_tick()
+        if not self.parallel.finished:
+            self.parallel.advance_tick()
+        self._check_done()
+
+    def _decay_effects(self, sess: SimSession, dt: float) -> None:
+        if sess.pulses:
+            alive: list[PulseEffect] = []
+            for p in sess.pulses:
+                p.life -= dt / max(0.05, p.duration)
+                if p.life > 0.0:
+                    alive.append(p)
+            sess.pulses = alive
+        for k in list(sess.active_thread_activity.keys()):
+            val = sess.active_thread_activity[k] - dt * 1.4
+            if val <= 0.0:
+                del sess.active_thread_activity[k]
+            else:
+                sess.active_thread_activity[k] = val
+
+    def _check_done(self) -> None:
+        if self.serial.finished and self.parallel.finished:
+            self.both_done = True
+            if not self._summary_triggered:
+                self._summary_triggered = True
+                self.show_summary = True
+
+    def update(self, dt: float) -> None:
+        self.sync_visual_settings()
+        self._decay_effects(self.serial, dt)
+        self._decay_effects(self.parallel, dt)
+
+        if self.paused or self.both_done:
+            if self.serial.finished:
+                self.serial.tick_progress = 1.0
+            if self.parallel.finished:
+                self.parallel.tick_progress = 1.0
+            return
+
+        if self.ccfg.race_mode or self.ticks_per_sec >= 50.0:
+            for sess in (self.serial, self.parallel):
+                if not sess.finished:
+                    for _ in range(3):
+                        if sess.finished:
+                            break
+                        sess.advance_tick()
+                    sess.tick_progress = 1.0
+        else:
+            for sess in (self.serial, self.parallel):
+                if sess.finished:
+                    sess.tick_progress = 1.0
+                    continue
+                sess.tick_progress += dt * self.ticks_per_sec
+                steps = 0
+                while sess.tick_progress >= 1.0 and steps < 4 and not sess.finished:
+                    sess.advance_tick()
+                    steps += 1
+                if sess.tick_progress > 1.0 or sess.finished:
+                    sess.tick_progress = 1.0
+
+        self._check_done()
+
+    def close(self) -> None:
+        self.serial.close()
+        self.parallel.close()
+
+
 # ---------------------------------------------------------------------------
 # Setup Screen Rendering & Interaction
 # ---------------------------------------------------------------------------
@@ -821,6 +1056,7 @@ class SetupScreen:
         fonts: FontCache,
         mouse_pos: tuple[int, int],
         on_start: Callable[[], None],
+        on_compare: Callable[[], None] | None = None,
     ) -> None:
         surface.fill(BG_APP)
         w, h = surface.get_size()
@@ -858,20 +1094,53 @@ class SetupScreen:
         self._draw_compute_card(surface, hits, fonts, right_card, mouse_pos)
 
         # Bottom Launch Bar
-        cta_w = min(360, max(240, w // 4))
-        cta_rect = pygame.Rect((w - cta_w) // 2, h - 72, cta_w, 48)
-        ui_button(
-            surface,
-            hits,
-            fonts,
-            cta_rect,
-            "Start Warehouse Simulation  [Enter]",
-            on_start,
-            mouse_pos,
-            accent=True,
-            font_size=16,
-            radius=10,
-        )
+        if on_compare is not None:
+            btn_gap = 16
+            cta_w = min(330, max(220, (w - 2 * margin - btn_gap) // 2))
+            cmp_w = min(300, max(200, (w - 2 * margin - btn_gap) // 2))
+            total_w = cta_w + btn_gap + cmp_w
+            start_x = (w - total_w) // 2
+            cta_rect = pygame.Rect(start_x, h - 72, cta_w, 48)
+            cmp_rect = pygame.Rect(start_x + cta_w + btn_gap, h - 72, cmp_w, 48)
+            ui_button(
+                surface,
+                hits,
+                fonts,
+                cta_rect,
+                "Start Warehouse Simulation  [Enter]",
+                on_start,
+                mouse_pos,
+                accent=True,
+                font_size=15,
+                radius=10,
+            )
+            ui_button(
+                surface,
+                hits,
+                fonts,
+                cmp_rect,
+                "Compare Serial vs Parallel",
+                on_compare,
+                mouse_pos,
+                active=True,
+                font_size=15,
+                radius=10,
+            )
+        else:
+            cta_w = min(360, max(240, w // 4))
+            cta_rect = pygame.Rect((w - cta_w) // 2, h - 72, cta_w, 48)
+            ui_button(
+                surface,
+                hits,
+                fonts,
+                cta_rect,
+                "Start Warehouse Simulation  [Enter]",
+                on_start,
+                mouse_pos,
+                accent=True,
+                font_size=16,
+                radius=10,
+            )
 
     def _draw_warehouse_card(
         self,
@@ -1174,6 +1443,252 @@ class SetupScreen:
                 lambda v: setattr(self.cfg, "omp_schedule", str(v)),
                 mouse_pos,
             )
+
+
+class CompareSetupScreen:
+    """Test customizer screen for side-by-side Serial vs Parallel comparison."""
+
+    def __init__(self, ccfg: CompareConfig) -> None:
+        self.ccfg = ccfg
+        self.binaries = detect_available_binaries()
+
+    def draw(
+        self,
+        surface: pygame.Surface,
+        hits: HitRegistry,
+        fonts: FontCache,
+        mouse_pos: tuple[int, int],
+        on_back: Callable[[], None],
+        on_launch: Callable[[], None],
+    ) -> None:
+        surface.fill(BG_APP)
+        w, h = surface.get_size()
+        margin = max(24, min(48, w // 28))
+
+        # Header
+        header_rect = pygame.Rect(margin, 22, w - 2 * margin, 74)
+        draw_panel(surface, header_rect, bg=BG_PANEL, border=BORDER_SUBTLE, radius=12)
+        draw_text(
+            surface,
+            fonts.get(23, bold=True),
+            "Compare Serial vs Parallel  —  Customize Test",
+            (header_rect.x + 22, header_rect.y + 13),
+            TEXT_PRIMARY,
+        )
+        draw_text(
+            surface,
+            fonts.get(13),
+            "Both engines execute the exact same deterministic warehouse layout, seed, and order burst side-by-side.",
+            (header_rect.x + 22, header_rect.y + 45),
+            ACCENT_CYAN,
+        )
+
+        # Two config cards
+        cards_top = header_rect.bottom + 18
+        cards_bottom = h - 92
+        cards_h = max(360, cards_bottom - cards_top)
+        gap = 20
+        col_w = (w - 2 * margin - gap) // 2
+        left_card = pygame.Rect(margin, cards_top, col_w, cards_h)
+        right_card = pygame.Rect(margin + col_w + gap, cards_top, w - margin - (margin + col_w + gap), cards_h)
+
+        self._draw_workload_card(surface, hits, fonts, left_card, mouse_pos)
+        self._draw_engines_card(surface, hits, fonts, right_card, mouse_pos)
+
+        # Bottom action bar
+        btn_gap = 16
+        back_w = 180
+        cta_w = min(360, max(240, w // 3))
+        total_w = back_w + btn_gap + cta_w
+        sx = (w - total_w) // 2
+        ui_button(
+            surface, hits, fonts, pygame.Rect(sx, h - 72, back_w, 48),
+            "< Back to Setup", on_back, mouse_pos, font_size=14, radius=10,
+        )
+        ui_button(
+            surface, hits, fonts, pygame.Rect(sx + back_w + btn_gap, h - 72, cta_w, 48),
+            "Run Side-by-Side Comparison  [Enter]",
+            on_launch, mouse_pos, accent=True, font_size=15, radius=10,
+        )
+
+    def _draw_workload_card(
+        self,
+        surface: pygame.Surface,
+        hits: HitRegistry,
+        fonts: FontCache,
+        rect: pygame.Rect,
+        mouse_pos: tuple[int, int],
+    ) -> None:
+        draw_panel(surface, rect, bg=BG_PANEL, border=BORDER_SUBTLE, radius=12)
+        pad = 22
+        cx = rect.x + pad
+        cw = rect.width - 2 * pad
+        y = rect.y + 18
+
+        draw_text(surface, fonts.get(18, bold=True), "1. Test Workload & Warehouse", (cx, y), TEXT_PRIMARY)
+        y += 32
+
+        draw_text(surface, fonts.get(13), "Warehouse Size (Shelves)", (cx, y), TEXT_MUTED)
+        y += 22
+        ui_segmented(
+            surface, hits, fonts, pygame.Rect(cx, y, cw, 34),
+            [("12 Shelves", 12), ("24 Shelves", 24), ("48 Shelves", 48)],
+            self.ccfg.n_shelves,
+            lambda v: setattr(self.ccfg, "n_shelves", int(v)),
+            mouse_pos,
+        )
+        y += 46
+
+        row_h = 33
+        step_gap = 10
+        ui_stepper(
+            surface, hits, fonts, pygame.Rect(cx, y, cw, row_h),
+            "Robots (R0..Rn)", str(self.ccfg.n_robots),
+            lambda: setattr(self.ccfg, "n_robots", max(1, self.ccfg.n_robots - 1)),
+            lambda: setattr(self.ccfg, "n_robots", min(16, self.ccfg.n_robots + 1)),
+            mouse_pos, can_dec=self.ccfg.n_robots > 1, can_inc=self.ccfg.n_robots < 16,
+        )
+        y += row_h + step_gap
+
+        ui_stepper(
+            surface, hits, fonts, pygame.Rect(cx, y, cw, row_h),
+            "Test Orders (Burst)", str(self.ccfg.n_orders),
+            lambda: setattr(self.ccfg, "n_orders", max(2, self.ccfg.n_orders - 2)),
+            lambda: setattr(self.ccfg, "n_orders", min(40, self.ccfg.n_orders + 2)),
+            mouse_pos, can_dec=self.ccfg.n_orders > 2, can_inc=self.ccfg.n_orders < 40,
+        )
+        y += row_h + step_gap
+
+        ui_stepper(
+            surface, hits, fonts, pygame.Rect(cx, y, cw, row_h),
+            "Random Seed", str(self.ccfg.seed),
+            lambda: setattr(self.ccfg, "seed", max(1, self.ccfg.seed - 1)),
+            lambda: setattr(self.ccfg, "seed", min(9999, self.ccfg.seed + 1)),
+            mouse_pos, can_dec=self.ccfg.seed > 1, can_inc=self.ccfg.seed < 9999,
+        )
+        y += row_h + step_gap
+
+        ui_stepper(
+            surface, hits, fonts, pygame.Rect(cx, y, cw, row_h),
+            "Robot Carry Cap", str(self.ccfg.carry_cap),
+            lambda: setattr(self.ccfg, "carry_cap", max(1, self.ccfg.carry_cap - 1)),
+            lambda: setattr(self.ccfg, "carry_cap", min(5, self.ccfg.carry_cap + 1)),
+            mouse_pos, can_dec=self.ccfg.carry_cap > 1, can_inc=self.ccfg.carry_cap < 5,
+        )
+        y += row_h + step_gap
+
+        ui_stepper(
+            surface, hits, fonts, pygame.Rect(cx, y, cw, row_h),
+            "Pick Wait Ticks", str(self.ccfg.pick_ticks),
+            lambda: setattr(self.ccfg, "pick_ticks", max(0, self.ccfg.pick_ticks - 1)),
+            lambda: setattr(self.ccfg, "pick_ticks", min(10, self.ccfg.pick_ticks + 1)),
+            mouse_pos, can_dec=self.ccfg.pick_ticks > 0, can_inc=self.ccfg.pick_ticks < 10,
+        )
+        y += row_h + step_gap
+
+        ui_stepper(
+            surface, hits, fonts, pygame.Rect(cx, y, cw, row_h),
+            "Drop Wait Ticks", str(self.ccfg.drop_ticks),
+            lambda: setattr(self.ccfg, "drop_ticks", max(0, self.ccfg.drop_ticks - 1)),
+            lambda: setattr(self.ccfg, "drop_ticks", min(10, self.ccfg.drop_ticks + 1)),
+            mouse_pos, can_dec=self.ccfg.drop_ticks > 0, can_inc=self.ccfg.drop_ticks < 10,
+        )
+
+    def _draw_engines_card(
+        self,
+        surface: pygame.Surface,
+        hits: HitRegistry,
+        fonts: FontCache,
+        rect: pygame.Rect,
+        mouse_pos: tuple[int, int],
+    ) -> None:
+        draw_panel(surface, rect, bg=BG_PANEL, border=BORDER_SUBTLE, radius=12)
+        pad = 22
+        cx = rect.x + pad
+        cw = rect.width - 2 * pad
+        y = rect.y + 18
+
+        draw_text(surface, fonts.get(18, bold=True), "2. Serial vs Parallel Engines", (cx, y), TEXT_PRIMARY)
+        y += 32
+
+        # Serial Baseline Box
+        serial_box = pygame.Rect(cx, y, cw, 54)
+        draw_panel(surface, serial_box, bg=BG_CARD, border=BORDER_SUBTLE, radius=8)
+        serial_ok = self.binaries.get("serial") is not None
+        draw_text(
+            surface, fonts.get(13, bold=True),
+            "Baseline (Left):  Serial Engine  (1 Rank x 1 Thread)",
+            (serial_box.x + 12, serial_box.y + 8), ACCENT_AMBER,
+        )
+        draw_text(
+            surface, fonts.get(11, mono=True),
+            "engine_serial ready" if serial_ok else "Fallback: PyEngine (build C engines for true Serial)",
+            (serial_box.x + 12, serial_box.y + 30),
+            ACCENT_GREEN if serial_ok else TEXT_MUTED,
+        )
+        y += 66
+
+        # Parallel Engine Selector
+        draw_text(surface, fonts.get(13), "Parallel Engine (Right)", (cx, y), TEXT_MUTED)
+        y += 22
+        ui_segmented(
+            surface, hits, fonts, pygame.Rect(cx, y, cw, 34),
+            [("OpenMP", "omp"), ("MPI + OpenMP", "mpi")],
+            self.ccfg.parallel_mode,
+            lambda v: setattr(self.ccfg, "parallel_mode", str(v)),
+            mouse_pos,
+        )
+        y += 46
+
+        max_threads = max(2, os.cpu_count() or 4)
+        ui_stepper(
+            surface, hits, fonts, pygame.Rect(cx, y, cw, 34),
+            "Parallel OpenMP Threads", str(self.ccfg.omp_threads),
+            lambda: setattr(self.ccfg, "omp_threads", max(2, self.ccfg.omp_threads - 1)),
+            lambda: setattr(self.ccfg, "omp_threads", min(max_threads, self.ccfg.omp_threads + 1)),
+            mouse_pos, can_dec=self.ccfg.omp_threads > 2, can_inc=self.ccfg.omp_threads < max_threads,
+        )
+        y += 44
+
+        if self.ccfg.parallel_mode == "mpi":
+            ui_stepper(
+                surface, hits, fonts, pygame.Rect(cx, y, cw, 34),
+                "MPI Ranks", str(self.ccfg.mpi_ranks),
+                lambda: setattr(self.ccfg, "mpi_ranks", max(1, self.ccfg.mpi_ranks - 1)),
+                lambda: setattr(self.ccfg, "mpi_ranks", min(8, self.ccfg.mpi_ranks + 1)),
+                mouse_pos, can_dec=self.ccfg.mpi_ranks > 1, can_inc=self.ccfg.mpi_ranks < 8,
+            )
+            y += 44
+
+        draw_text(surface, fonts.get(13), "OpenMP Schedule", (cx, y), TEXT_MUTED)
+        y += 22
+        ui_segmented(
+            surface, hits, fonts, pygame.Rect(cx, y, cw, 32),
+            [("static", "static"), ("dynamic", "dynamic"), ("guided", "guided")],
+            self.ccfg.omp_schedule,
+            lambda v: setattr(self.ccfg, "omp_schedule", str(v)),
+            mouse_pos,
+        )
+        y += 44
+
+        draw_text(surface, fonts.get(13), "Propagation Mode", (cx, y), TEXT_MUTED)
+        y += 22
+        ui_segmented(
+            surface, hits, fonts, pygame.Rect(cx, y, cw, 34),
+            [("Synchronized Ticks", False), ("Race (Max Speed)", True)],
+            self.ccfg.race_mode,
+            lambda v: setattr(self.ccfg, "race_mode", bool(v)),
+            mouse_pos,
+        )
+        y += 40
+        note = (
+            "Race mode runs both at max speed so the faster engine finishes first."
+            if self.ccfg.race_mode
+            else "Synchronized mode advances both maps tick-by-tick to compare live paths & timings."
+        )
+        draw_text_clipped(
+            surface, fonts.get(11), note, pygame.Rect(cx, y, cw, 20), TEXT_DIM
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2221,6 +2736,455 @@ def _render_sidebar(
 
 
 # ---------------------------------------------------------------------------
+# Side-by-Side Serial vs Parallel Comparison View
+# ---------------------------------------------------------------------------
+
+
+def _count_robot_differences(serial_sess: SimSession, parallel_sess: SimSession) -> int:
+    """Count how many robots currently differ in position or assigned task."""
+    diffs = 0
+    for sr, pr in zip(serial_sess.wh.robots, parallel_sess.wh.robots):
+        s_tid = sr.trip.id if sr.trip is not None else None
+        p_tid = pr.trip.id if pr.trip is not None else None
+        if (sr.x, sr.y) != (pr.x, pr.y) or s_tid != p_tid:
+            diffs += 1
+    return diffs
+
+
+def _render_compare_pane(
+    surface: pygame.Surface,
+    sess: SimSession,
+    title: str,
+    accent: tuple[int, int, int],
+    fonts: FontCache,
+    pane_rect: pygame.Rect,
+    mouse_pos: tuple[int, int],
+) -> tuple[pygame.Rect, str | None]:
+    """Render one half (Serial or Parallel) of the side-by-side propagation view."""
+    draw_panel(surface, pane_rect, bg=BG_PANEL, border=accent if sess.finished else BORDER_SUBTLE, radius=10)
+
+    hdr_h = 34
+    hdr_r = pygame.Rect(pane_rect.x + 1, pane_rect.y + 1, pane_rect.width - 2, hdr_h)
+    pygame.draw.rect(surface, BG_CARD, hdr_r, border_top_left_radius=9, border_top_right_radius=9)
+    pygame.draw.line(surface, BORDER_SUBTLE, (hdr_r.x, hdr_r.bottom), (hdr_r.right, hdr_r.bottom), 1)
+
+    wh = sess.wh
+    summary = wh.stock_summary()
+    deliv = summary["delivered"]
+    total_target = summary["reserved"] + summary["carrying"] + summary["delivered"]
+    status_tag = "DONE" if sess.finished else f"Tick {wh.tick}"
+
+    draw_text(surface, fonts.get(13, bold=True), title, (hdr_r.x + 12, hdr_r.y + 9), accent)
+    meta_txt = (
+        f"{status_tag}  |  Deliv {deliv}/{max(1, total_target)}  |  "
+        f"Plan {sess.cum_total_ms:.2f} ms"
+    )
+    draw_text_clipped(
+        surface,
+        fonts.get(12, bold=True, mono=True),
+        meta_txt,
+        pygame.Rect(hdr_r.x + 170, hdr_r.y, hdr_r.width - 182, hdr_h),
+        ACCENT_GREEN if sess.finished else TEXT_PRIMARY,
+        align="right",
+    )
+
+    map_r = pygame.Rect(
+        pane_rect.x + 4,
+        hdr_r.bottom + 2,
+        pane_rect.width - 8,
+        max(80, pane_rect.bottom - hdr_r.bottom - 6),
+    )
+    prev_clip = surface.get_clip()
+    surface.set_clip(map_r)
+    if sess.view_mode == "3D":
+        hover_tip, _ = render_map_3d_iso(surface, sess, fonts, map_r, mouse_pos)
+    else:
+        hover_tip, _ = render_map_2d(surface, sess, fonts, map_r, mouse_pos)
+    surface.set_clip(prev_clip)
+
+    if hover_tip and map_r.collidepoint(mouse_pos):
+        tip_r = pygame.Rect(map_r.x + 8, map_r.bottom - 24, map_r.width - 16, 20)
+        draw_panel(surface, tip_r, bg=BG_INPUT, border=BORDER_SUBTLE, radius=4)
+        draw_text_clipped(
+            surface, fonts.get(11, mono=True), hover_tip, tip_r.inflate(-10, 0), TEXT_PRIMARY
+        )
+
+    return map_r, hover_tip
+
+
+def _render_compare_bottom_bar(
+    surface: pygame.Surface,
+    cmp_sess: CompareSession,
+    fonts: FontCache,
+    bar_rect: pygame.Rect,
+) -> None:
+    """Render live kernel timings, thread utilization, and live speedup delta."""
+    draw_panel(surface, bar_rect, bg=BG_PANEL, border=BORDER_SUBTLE, radius=10)
+    pad = 12
+    gap = 12
+    col_w = (bar_rect.width - 2 * pad - 2 * gap) // 3
+    left_r = pygame.Rect(bar_rect.x + pad, bar_rect.y + 10, col_w, bar_rect.height - 20)
+    mid_r = pygame.Rect(left_r.right + gap, bar_rect.y + 10, col_w, bar_rect.height - 20)
+    right_r = pygame.Rect(mid_r.right + gap, bar_rect.y + 10, bar_rect.right - pad - (mid_r.right + gap), bar_rect.height - 20)
+
+    def _draw_side_card(r: pygame.Rect, sess: SimSession, label: str, accent: tuple[int, int, int], threads: int) -> None:
+        draw_panel(surface, r, bg=BG_CARD, border=BORDER_SUBTLE, radius=8)
+        x = r.x + 12
+        y = r.y + 8
+        cw = r.width - 24
+        draw_text_clipped(
+            surface, fonts.get(13, bold=True),
+            f"{label} ({sess.engine.backend_name})",
+            pygame.Rect(x, y, cw, 18), accent,
+        )
+        y += 22
+        draw_text_clipped(
+            surface, fonts.get(11, mono=True),
+            f"Plan Calls: {sess.plan_calls}  |  Steps: {sess.total_robot_steps}",
+            pygame.Rect(x, y, cw, 16), TEXT_MUTED,
+        )
+        y += 18
+        draw_text_clipped(
+            surface, fonts.get(11, mono=True),
+            f"K1 BFS: {sess.cum_k1_ms:.2f}  K3 Auc: {sess.cum_k3_ms:.2f}  K4 A*: {sess.cum_k4_ms:.2f} ms",
+            pygame.Rect(x, y, cw, 16), TEXT_PRIMARY,
+        )
+        y += 20
+        # Thread pills
+        n_show = min(8, max(1, threads))
+        pill_gap = 4
+        pill_w = max(24, (cw - (n_show - 1) * pill_gap) // n_show)
+        pill_h = max(22, r.bottom - y - 8)
+        for t_idx in range(n_show):
+            pr = pygame.Rect(x + t_idx * (pill_w + pill_gap), y, pill_w, min(32, pill_h))
+            act = sess.active_thread_activity.get((0, t_idx), 0.0)
+            col = lerp_color(BG_INPUT, accent, min(1.0, act))
+            pygame.draw.rect(surface, col, pr, border_radius=4)
+            pygame.draw.rect(surface, BORDER_SUBTLE, pr, width=1, border_radius=4)
+            draw_text(
+                surface, fonts.get(10, bold=True, mono=True),
+                f"C{t_idx}", pr.center, TEXT_PRIMARY, anchor="center",
+            )
+
+    _draw_side_card(left_r, cmp_sess.serial, "Serial 1T", ACCENT_AMBER, 1)
+    _draw_side_card(right_r, cmp_sess.parallel, f"Parallel {cmp_sess.ccfg.omp_threads}T", ACCENT_CYAN, cmp_sess.ccfg.omp_threads)
+
+    # Center: Live Difference & Speedup
+    draw_panel(surface, mid_r, bg=BG_CARD, border=BORDER_SUBTLE, radius=8)
+    mx = mid_r.x + 12
+    my = mid_r.y + 8
+    mcw = mid_r.width - 24
+    s_ms = cmp_sess.serial.cum_total_ms
+    p_ms = cmp_sess.parallel.cum_total_ms
+    speedup = (s_ms / p_ms) if p_ms > 1e-6 else 1.0
+    saved_ms = s_ms - p_ms
+    saved_pct = ((saved_ms / s_ms) * 100.0) if s_ms > 1e-6 else 0.0
+    diffs = _count_robot_differences(cmp_sess.serial, cmp_sess.parallel)
+
+    draw_text_clipped(
+        surface, fonts.get(13, bold=True),
+        f"Live Speedup: {speedup:.2f}x   ({saved_pct:+.1f}% time)",
+        pygame.Rect(mx, my, mcw, 18),
+        ACCENT_GREEN if speedup >= 1.0 else ACCENT_AMBER,
+    )
+    my += 22
+
+    # Horizontal comparison bars
+    max_ms = max(0.01, s_ms, p_ms)
+    for lbl, val, col in (("Serial  ", s_ms, ACCENT_AMBER), ("Parallel", p_ms, ACCENT_CYAN)):
+        draw_text(surface, fonts.get(11, mono=True), f"{lbl} {val:6.2f}ms", (mx, my), TEXT_MUTED)
+        bar_x = mx + 122
+        bar_w = max(40, mcw - 122)
+        bg_bar = pygame.Rect(bar_x, my + 2, bar_w, 12)
+        pygame.draw.rect(surface, BG_INPUT, bg_bar, border_radius=3)
+        fill_w = int(bar_w * min(1.0, val / max_ms))
+        if fill_w > 0:
+            pygame.draw.rect(surface, col, pygame.Rect(bar_x, my + 2, fill_w, 12), border_radius=3)
+        my += 20
+
+    diff_txt = f"Delta: {saved_ms:+.2f} ms  |  Robot State Diffs: {diffs}"
+    draw_text_clipped(
+        surface, fonts.get(11, mono=True), diff_txt,
+        pygame.Rect(mx, my + 2, mcw, 16), TEXT_PRIMARY,
+    )
+
+
+def _render_compare_summary_modal(
+    surface: pygame.Surface,
+    cmp_sess: CompareSession,
+    hits: HitRegistry,
+    fonts: FontCache,
+    mouse_pos: tuple[int, int],
+    on_close_modal: Callable[[], None],
+    on_customize: Callable[[], None],
+    on_rerun: Callable[[], None],
+    on_setup: Callable[[], None],
+) -> None:
+    """Render the final Serial vs Parallel comparison report & chart overlay."""
+    w, h = surface.get_size()
+    dim = pygame.Surface((w, h), pygame.SRCALPHA)
+    dim.fill((6, 10, 18, 195))
+    surface.blit(dim, (0, 0))
+
+    mw = min(960, w - 48)
+    mh = min(610, h - 44)
+    mr = pygame.Rect((w - mw) // 2, (h - mh) // 2, mw, mh)
+    draw_panel(surface, mr, bg=BG_PANEL, border=ACCENT_CYAN, radius=14)
+
+    s = cmp_sess.serial
+    p = cmp_sess.parallel
+    s_ms = s.cum_total_ms
+    p_ms = p.cum_total_ms
+    speedup = (s_ms / p_ms) if p_ms > 1e-6 else 1.0
+    saved_pct = ((s_ms - p_ms) / s_ms * 100.0) if s_ms > 1e-6 else 0.0
+    threads = max(1, cmp_sess.ccfg.omp_threads * (cmp_sess.ccfg.mpi_ranks if cmp_sess.ccfg.parallel_mode == "mpi" else 1))
+    eff_pct = (speedup / threads) * 100.0
+
+    # Banner
+    pad = 20
+    banner = pygame.Rect(mr.x + pad, mr.y + 16, mw - 2 * pad, 56)
+    draw_panel(surface, banner, bg=BG_CARD, border=ACCENT_GREEN if speedup >= 1.0 else ACCENT_AMBER, radius=10)
+    if speedup >= 1.0:
+        headline = f"Comparison Complete — Parallel is {speedup:.2f}x Faster in Planning ({saved_pct:.1f}% Time Saved)"
+        hcol = ACCENT_GREEN
+    else:
+        headline = f"Comparison Complete — Serial vs Parallel ({speedup:.2f}x)"
+        hcol = ACCENT_AMBER
+    draw_text_clipped(
+        surface, fonts.get(18, bold=True), headline,
+        pygame.Rect(banner.x + 16, banner.y + 8, banner.width - 32, 24), hcol,
+    )
+    sub = (
+        f"Workload: {cmp_sess.ccfg.n_shelves} shelves, {cmp_sess.ccfg.n_robots} robots, "
+        f"{len(cmp_sess.orders)} orders (seed={cmp_sess.ccfg.seed})  |  "
+        f"Serial: {s.engine.backend_name} (1T) vs Parallel: {p.engine.backend_name} ({threads}T)"
+    )
+    draw_text_clipped(
+        surface, fonts.get(12, mono=True), sub,
+        pygame.Rect(banner.x + 16, banner.y + 33, banner.width - 32, 18), TEXT_MUTED,
+    )
+
+    # Body: Left Table + Right Chart
+    body_top = banner.bottom + 14
+    body_h = mr.bottom - 74 - body_top
+    gap = 16
+    left_w = int((mw - 2 * pad - gap) * 0.54)
+    right_w = mw - 2 * pad - gap - left_w
+    table_r = pygame.Rect(mr.x + pad, body_top, left_w, body_h)
+    chart_r = pygame.Rect(table_r.right + gap, body_top, right_w, body_h)
+
+    draw_panel(surface, table_r, bg=BG_CARD, border=BORDER_SUBTLE, radius=10)
+    draw_panel(surface, chart_r, bg=BG_CARD, border=BORDER_SUBTLE, radius=10)
+
+    # Metrics Table
+    tx = table_r.x + 14
+    ty = table_r.y + 12
+    cw = table_r.width - 28
+    c0, c1, c2, c3 = tx, tx + int(cw * 0.42), tx + int(cw * 0.61), tx + int(cw * 0.80)
+    draw_text(surface, fonts.get(12, bold=True), "Metric", (c0, ty), TEXT_MUTED)
+    draw_text(surface, fonts.get(12, bold=True), "Serial", (c1, ty), ACCENT_AMBER)
+    draw_text(surface, fonts.get(12, bold=True), "Parallel", (c2, ty), ACCENT_CYAN)
+    draw_text(surface, fonts.get(12, bold=True), "Diff / Speedup", (c3, ty), ACCENT_GREEN)
+    ty += 22
+    pygame.draw.line(surface, BORDER_SUBTLE, (tx, ty), (tx + cw, ty), 1)
+    ty += 6
+
+    def _spd(a: float, b: float) -> str:
+        return f"{(a / b):.2f}x" if b > 1e-6 else "—"
+
+    s_avg = s_ms / max(1, s.plan_calls)
+    p_avg = p_ms / max(1, p.plan_calls)
+    s_sum = s.wh.stock_summary()
+    p_sum = p.wh.stock_summary()
+    rows = [
+        ("Total Plan Time", f"{s_ms:.2f} ms", f"{p_ms:.2f} ms", _spd(s_ms, p_ms)),
+        ("K1 BFS Kernel", f"{s.cum_k1_ms:.2f} ms", f"{p.cum_k1_ms:.2f} ms", _spd(s.cum_k1_ms, p.cum_k1_ms)),
+        ("K3 Auction Kernel", f"{s.cum_k3_ms:.2f} ms", f"{p.cum_k3_ms:.2f} ms", _spd(s.cum_k3_ms, p.cum_k3_ms)),
+        ("K4 A* + Conflict", f"{s.cum_k4_ms:.2f} ms", f"{p.cum_k4_ms:.2f} ms", _spd(s.cum_k4_ms, p.cum_k4_ms)),
+        ("Avg / Peak Call", f"{s_avg:.2f}/{s.peak_total_ms:.1f}", f"{p_avg:.2f}/{p.peak_total_ms:.1f}", _spd(s_avg, p_avg)),
+        ("Ticks to Finish", f"{s.finish_tick or s.wh.tick}", f"{p.finish_tick or p.wh.tick}", f"{(p.finish_tick or p.wh.tick) - (s.finish_tick or s.wh.tick):+d}"),
+        ("Robot Steps", f"{s.total_robot_steps}", f"{p.total_robot_steps}", f"{p.total_robot_steps - s.total_robot_steps:+d}"),
+        ("Delivered Stock", f"{s_sum['delivered']}/{s_sum['initial']}", f"{p_sum['delivered']}/{p_sum['initial']}", "CONSERVED" if s_sum["delivered"] == p_sum["delivered"] else "DIFF"),
+        ("Parallel Efficiency", "100.0%", f"{eff_pct:.1f}%", f"{threads}T"),
+    ]
+    row_h = max(24, (table_r.bottom - ty - 10) // len(rows))
+    for i, (mname, sv, pv, dv) in enumerate(rows):
+        if i % 2 == 0:
+            pygame.draw.rect(surface, BG_INPUT, pygame.Rect(tx - 4, ty - 2, cw + 8, row_h - 2), border_radius=4)
+        draw_text(surface, fonts.get(12), mname, (c0, ty + 2), TEXT_PRIMARY)
+        draw_text(surface, fonts.get(12, mono=True), sv, (c1, ty + 2), TEXT_PRIMARY)
+        draw_text(surface, fonts.get(12, mono=True), pv, (c2, ty + 2), TEXT_PRIMARY)
+        draw_text(surface, fonts.get(12, bold=True, mono=True), dv, (c3, ty + 2), ACCENT_GREEN if "x" in dv or dv == "CONSERVED" else TEXT_MUTED)
+        ty += row_h
+
+    # Grouped Bar Chart in Right Panel
+    cx = chart_r.x + 16
+    cy = chart_r.y + 12
+    draw_text(surface, fonts.get(14, bold=True), "Kernel Time Comparison (ms)", (cx, cy), TEXT_PRIMARY)
+    # Legend
+    pygame.draw.rect(surface, ACCENT_AMBER, pygame.Rect(cx, cy + 24, 12, 12), border_radius=2)
+    draw_text(surface, fonts.get(11), "Serial (1T)", (cx + 18, cy + 23), TEXT_MUTED)
+    pygame.draw.rect(surface, ACCENT_CYAN, pygame.Rect(cx + 100, cy + 24, 12, 12), border_radius=2)
+    draw_text(surface, fonts.get(11), f"Parallel ({threads}T)", (cx + 118, cy + 23), TEXT_MUTED)
+
+    plot_r = pygame.Rect(cx, cy + 48, chart_r.width - 32, chart_r.height - 86)
+    pygame.draw.rect(surface, BG_INPUT, plot_r, border_radius=8)
+    groups = [
+        ("K1 BFS", s.cum_k1_ms, p.cum_k1_ms),
+        ("K3 Auc", s.cum_k3_ms, p.cum_k3_ms),
+        ("K4 A*", s.cum_k4_ms, p.cum_k4_ms),
+        ("Total", s_ms, p_ms),
+    ]
+    max_val = max(0.01, max(max(a, b) for _, a, b in groups))
+    gw = plot_r.width // len(groups)
+    bar_area_h = plot_r.height - 46
+    base_y = plot_r.bottom - 26
+    pygame.draw.line(surface, BORDER_SUBTLE, (plot_r.x + 10, base_y), (plot_r.right - 10, base_y), 1)
+    for idx, (gname, sv, pv) in enumerate(groups):
+        gx = plot_r.x + idx * gw + gw // 2
+        bw = max(16, min(28, gw // 4))
+        sh = int(bar_area_h * (sv / max_val))
+        ph = int(bar_area_h * (pv / max_val))
+        sr_bar = pygame.Rect(gx - bw - 3, base_y - max(2, sh), bw, max(2, sh))
+        pr_bar = pygame.Rect(gx + 3, base_y - max(2, ph), bw, max(2, ph))
+        pygame.draw.rect(surface, ACCENT_AMBER, sr_bar, border_top_left_radius=3, border_top_right_radius=3)
+        pygame.draw.rect(surface, ACCENT_CYAN, pr_bar, border_top_left_radius=3, border_top_right_radius=3)
+        draw_text(surface, fonts.get(11, bold=True), gname, (gx, base_y + 12), TEXT_PRIMARY, anchor="center")
+        draw_text(surface, fonts.get(9, mono=True), f"{sv:.1f}", (sr_bar.centerx, sr_bar.y - 8), ACCENT_AMBER, anchor="center")
+        draw_text(surface, fonts.get(9, mono=True), f"{pv:.1f}", (pr_bar.centerx, pr_bar.y - 8), ACCENT_CYAN, anchor="center")
+
+    # Bottom action buttons
+    by = mr.bottom - 56
+    btns = [
+        ("Inspect Maps", on_close_modal, False),
+        ("Customize Test", on_customize, False),
+        ("Re-Run", on_rerun, True),
+        ("Back to Setup", on_setup, False),
+    ]
+    bw = 155
+    bgap = 14
+    total_bw = len(btns) * bw + (len(btns) - 1) * bgap
+    bx = mr.x + (mw - total_bw) // 2
+    for label, cb, is_acc in btns:
+        ui_button(surface, hits, fonts, pygame.Rect(bx, by, bw, 38), label, cb, mouse_pos, accent=is_acc, font_size=13)
+        bx += bw + bgap
+
+
+def render_compare_view(
+    surface: pygame.Surface,
+    cmp_sess: CompareSession,
+    hits: HitRegistry,
+    fonts: FontCache,
+    mouse_pos: tuple[int, int],
+    on_back_to_setup: Callable[[], None],
+    on_customize: Callable[[], None],
+    on_rerun: Callable[[], None],
+) -> tuple[pygame.Rect, pygame.Rect]:
+    """Render side-by-side Serial vs Parallel propagation, live delta bar, and summary."""
+    surface.fill(BG_APP)
+    w, h = surface.get_size()
+    pad = 12
+
+    # 1. Top Toolbar
+    toolbar_r = pygame.Rect(pad, pad, w - 2 * pad, 48)
+    draw_panel(surface, toolbar_r, bg=BG_PANEL, border=BORDER_SUBTLE, radius=10)
+    tx = toolbar_r.x + 12
+    ty = toolbar_r.y + 8
+    btn_h = 32
+
+    ui_button(surface, hits, fonts, pygame.Rect(tx, ty, 76, btn_h), "< Setup", on_back_to_setup, mouse_pos, font_size=12)
+    tx += 82
+    ui_button(surface, hits, fonts, pygame.Rect(tx, ty, 88, btn_h), "Customize", on_customize, mouse_pos, font_size=12)
+    tx += 94
+    ui_button(
+        surface, hits, fonts, pygame.Rect(tx, ty, 68, btn_h),
+        "Play" if cmp_sess.paused else "Pause",
+        lambda: setattr(cmp_sess, "paused", not cmp_sess.paused),
+        mouse_pos, active=cmp_sess.paused, accent=cmp_sess.paused, font_size=12,
+    )
+    tx += 74
+    ui_button(
+        surface, hits, fonts, pygame.Rect(tx, ty, 52, btn_h),
+        "Step", cmp_sess.step_once, mouse_pos, font_size=12,
+    )
+    tx += 58
+    ui_segmented(
+        surface, hits, fonts, pygame.Rect(tx, ty, 152, btn_h),
+        [("1x", 2.0), ("2x", 4.0), ("4x", 8.0), ("MAX", 60.0)],
+        cmp_sess.ticks_per_sec,
+        lambda v: setattr(cmp_sess, "ticks_per_sec", float(v)),
+        mouse_pos, font_size=11, gap=4,
+    )
+    tx += 158
+    ui_segmented(
+        surface, hits, fonts, pygame.Rect(tx, ty, 84, btn_h),
+        [("2D", "2D"), ("3D", "3D")],
+        cmp_sess.view_mode,
+        lambda v: setattr(cmp_sess, "view_mode", str(v)),
+        mouse_pos, font_size=11, gap=4,
+    )
+    tx += 90
+    ui_button(
+        surface, hits, fonts, pygame.Rect(tx, ty, 58, btn_h),
+        "Paths",
+        lambda: setattr(cmp_sess, "show_paths", not cmp_sess.show_paths),
+        mouse_pos, active=cmp_sess.show_paths, font_size=11,
+    )
+    tx += 64
+    ui_button(surface, hits, fonts, pygame.Rect(tx, ty, 64, btn_h), "Re-Run", on_rerun, mouse_pos, font_size=11)
+    tx += 70
+
+    if cmp_sess.both_done:
+        ui_button(
+            surface, hits, fonts, pygame.Rect(tx, ty, 82, btn_h),
+            "Summary",
+            lambda: setattr(cmp_sess, "show_summary", not cmp_sess.show_summary),
+            mouse_pos, active=cmp_sess.show_summary, accent=True, font_size=12,
+        )
+        tx += 88
+
+    s_ms = cmp_sess.serial.cum_total_ms
+    p_ms = cmp_sess.parallel.cum_total_ms
+    spd = (s_ms / p_ms) if p_ms > 1e-6 else 1.0
+    info_txt = f"Seed #{cmp_sess.ccfg.seed}  |  Orders {len(cmp_sess.orders)}  |  Speedup {spd:.2f}x"
+    if toolbar_r.right - tx > 110:
+        draw_text_clipped(
+            surface, fonts.get(12, bold=True, mono=True), info_txt,
+            pygame.Rect(tx + 6, toolbar_r.y, toolbar_r.right - tx - 18, toolbar_r.height),
+            ACCENT_GREEN if cmp_sess.both_done else ACCENT_CYAN, align="right",
+        )
+
+    # 2. Bottom Comparison Telemetry Bar
+    bench_h = max(126, min(155, int(h * 0.20)))
+    bench_r = pygame.Rect(pad, h - pad - bench_h, w - 2 * pad, bench_h)
+    _render_compare_bottom_bar(surface, cmp_sess, fonts, bench_r)
+
+    # 3. Split-Screen Side-by-Side Maps
+    mid_top = toolbar_r.bottom + 10
+    mid_h = max(220, bench_r.top - mid_top - 10)
+    gap = 12
+    pane_w = (w - 2 * pad - gap) // 2
+    left_pane = pygame.Rect(pad, mid_top, pane_w, mid_h)
+    right_pane = pygame.Rect(left_pane.right + gap, mid_top, w - pad - (left_pane.right + gap), mid_h)
+
+    serial_title = "SERIAL  (1 Rank x 1 Thread)"
+    par_label = "MPI+OMP" if cmp_sess.ccfg.parallel_mode == "mpi" else "OpenMP"
+    parallel_title = f"PARALLEL  ({par_label}, {cmp_sess.ccfg.omp_threads}T)"
+
+    left_map_r, _ = _render_compare_pane(surface, cmp_sess.serial, serial_title, ACCENT_AMBER, fonts, left_pane, mouse_pos)
+    right_map_r, _ = _render_compare_pane(surface, cmp_sess.parallel, parallel_title, ACCENT_CYAN, fonts, right_pane, mouse_pos)
+
+    if cmp_sess.show_summary and cmp_sess.both_done:
+        _render_compare_summary_modal(
+            surface, cmp_sess, hits, fonts, mouse_pos,
+            lambda: setattr(cmp_sess, "show_summary", False),
+            on_customize, on_rerun, on_back_to_setup,
+        )
+
+    return left_map_r, right_map_r
+
+
+# ---------------------------------------------------------------------------
 # Entry Point & Main Event Loop
 # ---------------------------------------------------------------------------
 
@@ -2258,7 +3222,29 @@ def _run_smoke_test(cfg: SimConfig) -> int:
     hits = HitRegistry()
 
     setup = SetupScreen(cfg)
-    setup.draw(screen, hits, fonts, (100, 100), lambda: None)
+    setup.draw(screen, hits, fonts, (100, 100), lambda: None, lambda: None)
+
+    ccfg = CompareConfig(
+        n_shelves=12,
+        n_robots=4,
+        n_orders=4,
+        seed=42,
+        omp_threads=min(4, max(2, os.cpu_count() or 2)),
+    )
+    cmp_setup = CompareSetupScreen(ccfg)
+    hits.clear()
+    cmp_setup.draw(screen, hits, fonts, (100, 100), lambda: None, lambda: None)
+    cmp_sess = CompareSession(ccfg)
+    try:
+        for _ in range(15):
+            cmp_sess.update(0.25)
+            hits.clear()
+            render_compare_view(
+                screen, cmp_sess, hits, fonts, (400, 300),
+                lambda: None, lambda: None, lambda: None,
+            )
+    finally:
+        cmp_sess.close()
 
     with tempfile.TemporaryDirectory() as tmpdir:
         session = SimSession(cfg, db_path=Path(tmpdir) / "smoke.db")
@@ -2308,23 +3294,72 @@ def main(argv: list[str] | None = None) -> int:
     hits = HitRegistry()
 
     setup_screen = SetupScreen(cfg)
+    ccfg = CompareConfig(
+        n_shelves=cfg.n_shelves,
+        n_robots=max(2, cfg.n_robots),
+        shelf_cap=cfg.shelf_cap,
+        carry_cap=cfg.carry_cap,
+        pick_ticks=cfg.pick_ticks,
+        drop_ticks=cfg.drop_ticks,
+        omp_threads=max(2, cfg.omp_threads),
+        omp_schedule=cfg.omp_schedule,
+    )
+    compare_setup_screen = CompareSetupScreen(ccfg)
     session: SimSession | None = SimSession(cfg) if args.start else None
+    cmp_session: CompareSession | None = None
+    screen_mode = "sim" if args.start else "setup"  # "setup" | "sim" | "compare_setup" | "compare"
+
     dragging_iso = False
     drag_last = (0, 0)
     last_map_rect = pygame.Rect(0, 0, 0, 0)
+    last_cmp_rects: tuple[pygame.Rect, pygame.Rect] = (pygame.Rect(0, 0, 0, 0), pygame.Rect(0, 0, 0, 0))
     last_hovered_sku: int | None = None
 
     def start_simulation() -> None:
-        nonlocal session
+        nonlocal session, cmp_session, screen_mode
+        if cmp_session is not None:
+            cmp_session.close()
+            cmp_session = None
         if session is not None:
             session.close()
         session = SimSession(cfg)
+        screen_mode = "sim"
 
-    def back_to_setup() -> None:
-        nonlocal session
+    def open_compare_setup() -> None:
+        nonlocal session, cmp_session, screen_mode
         if session is not None:
             session.close()
             session = None
+        if cmp_session is not None:
+            cmp_session.close()
+            cmp_session = None
+        ccfg.n_shelves = cfg.n_shelves
+        ccfg.n_robots = max(2, cfg.n_robots)
+        ccfg.shelf_cap = cfg.shelf_cap
+        ccfg.carry_cap = cfg.carry_cap
+        ccfg.pick_ticks = cfg.pick_ticks
+        ccfg.drop_ticks = cfg.drop_ticks
+        screen_mode = "compare_setup"
+
+    def start_comparison() -> None:
+        nonlocal session, cmp_session, screen_mode
+        if session is not None:
+            session.close()
+            session = None
+        if cmp_session is not None:
+            cmp_session.close()
+        cmp_session = CompareSession(ccfg)
+        screen_mode = "compare"
+
+    def back_to_setup() -> None:
+        nonlocal session, cmp_session, screen_mode
+        if session is not None:
+            session.close()
+            session = None
+        if cmp_session is not None:
+            cmp_session.close()
+            cmp_session = None
+        screen_mode = "setup"
 
     def reset_simulation() -> None:
         start_simulation()
@@ -2346,12 +3381,33 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         screen = pygame.display.get_surface() or screen
                 elif event.type == pygame.KEYDOWN:
-                    if session is None:
+                    if screen_mode == "setup":
                         if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
                             start_simulation()
                         elif event.key == pygame.K_ESCAPE:
                             running = False
-                    else:
+                    elif screen_mode == "compare_setup":
+                        if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                            start_comparison()
+                        elif event.key == pygame.K_ESCAPE:
+                            back_to_setup()
+                    elif screen_mode == "compare" and cmp_session is not None:
+                        if event.key == pygame.K_SPACE:
+                            cmp_session.paused = not cmp_session.paused
+                        elif event.key == pygame.K_PERIOD:
+                            cmp_session.step_once()
+                        elif event.key in (pygame.K_v, pygame.K_TAB):
+                            cmp_session.view_mode = "3D" if cmp_session.view_mode == "2D" else "2D"
+                        elif event.key == pygame.K_p:
+                            cmp_session.show_paths = not cmp_session.show_paths
+                        elif event.key == pygame.K_r:
+                            start_comparison()
+                        elif event.key == pygame.K_ESCAPE:
+                            if cmp_session.show_summary:
+                                cmp_session.show_summary = False
+                            else:
+                                back_to_setup()
+                    elif screen_mode == "sim" and session is not None:
                         if event.key == pygame.K_SPACE:
                             session.paused = not session.paused
                         elif event.key == pygame.K_PERIOD:
@@ -2367,14 +3423,19 @@ def main(argv: list[str] | None = None) -> int:
                             reset_simulation()
                         elif event.key == pygame.K_ESCAPE:
                             back_to_setup()
-                elif event.type == pygame.MOUSEWHEEL and session is not None:
-                    if session.view_mode == "3D" and last_map_rect.collidepoint(mouse_pos):
-                        factor = 1.1 if event.y > 0 else 0.9
-                        session.iso_zoom = max(0.45, min(2.5, session.iso_zoom * factor))
+                elif event.type == pygame.MOUSEWHEEL:
+                    if screen_mode == "sim" and session is not None:
+                        if session.view_mode == "3D" and last_map_rect.collidepoint(mouse_pos):
+                            factor = 1.1 if event.y > 0 else 0.9
+                            session.iso_zoom = max(0.45, min(2.5, session.iso_zoom * factor))
+                    elif screen_mode == "compare" and cmp_session is not None:
+                        if cmp_session.view_mode == "3D" and any(r.collidepoint(mouse_pos) for r in last_cmp_rects):
+                            factor = 1.1 if event.y > 0 else 0.9
+                            cmp_session.iso_zoom = max(0.45, min(2.5, cmp_session.iso_zoom * factor))
                 elif event.type == pygame.MOUSEBUTTONDOWN:
                     if event.button == 1:
                         if not hits.handle_click(event.pos):
-                            if session is not None and last_map_rect.collidepoint(event.pos):
+                            if screen_mode == "sim" and session is not None and last_map_rect.collidepoint(event.pos):
                                 if last_hovered_sku is not None:
                                     session.selected_sku = last_hovered_sku
                                     session.set_toast(
@@ -2383,24 +3444,49 @@ def main(argv: list[str] | None = None) -> int:
                                 elif session.view_mode == "3D":
                                     dragging_iso = True
                                     drag_last = event.pos
-                    elif event.button in (2, 3) and session is not None and session.view_mode == "3D":
-                        if last_map_rect.collidepoint(event.pos):
+                            elif screen_mode == "compare" and cmp_session is not None and cmp_session.view_mode == "3D":
+                                if any(r.collidepoint(event.pos) for r in last_cmp_rects):
+                                    dragging_iso = True
+                                    drag_last = event.pos
+                    elif event.button in (2, 3):
+                        if screen_mode == "sim" and session is not None and session.view_mode == "3D" and last_map_rect.collidepoint(event.pos):
+                            dragging_iso = True
+                            drag_last = event.pos
+                        elif screen_mode == "compare" and cmp_session is not None and cmp_session.view_mode == "3D" and any(r.collidepoint(event.pos) for r in last_cmp_rects):
                             dragging_iso = True
                             drag_last = event.pos
                 elif event.type == pygame.MOUSEBUTTONUP:
                     if event.button in (1, 2, 3):
                         dragging_iso = False
-                elif event.type == pygame.MOUSEMOTION and dragging_iso and session is not None:
+                elif event.type == pygame.MOUSEMOTION and dragging_iso:
                     dx = event.pos[0] - drag_last[0]
                     dy = event.pos[1] - drag_last[1]
                     drag_last = event.pos
-                    session.iso_pan[0] += dx
-                    session.iso_pan[1] += dy
+                    if screen_mode == "sim" and session is not None:
+                        session.iso_pan[0] += dx
+                        session.iso_pan[1] += dy
+                    elif screen_mode == "compare" and cmp_session is not None:
+                        cmp_session.iso_pan[0] += dx
+                        cmp_session.iso_pan[1] += dy
 
             hits.clear()
-            if session is None:
-                setup_screen.draw(screen, hits, fonts, mouse_pos, start_simulation)
-            else:
+            if screen_mode == "setup":
+                setup_screen.draw(screen, hits, fonts, mouse_pos, start_simulation, open_compare_setup)
+            elif screen_mode == "compare_setup":
+                compare_setup_screen.draw(screen, hits, fonts, mouse_pos, back_to_setup, start_comparison)
+            elif screen_mode == "compare" and cmp_session is not None:
+                cmp_session.update(dt)
+                last_cmp_rects = render_compare_view(
+                    screen,
+                    cmp_session,
+                    hits,
+                    fonts,
+                    mouse_pos,
+                    back_to_setup,
+                    open_compare_setup,
+                    start_comparison,
+                )
+            elif session is not None:
                 session.update(dt)
                 last_map_rect, last_hovered_sku = render_simulation_view(
                     screen,
@@ -2417,6 +3503,8 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if session is not None:
             session.close()
+        if cmp_session is not None:
+            cmp_session.close()
         pygame.quit()
     return 0
 
