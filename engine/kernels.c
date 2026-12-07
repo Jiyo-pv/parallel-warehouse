@@ -235,7 +235,7 @@ int run_k3_auction(const Input *in, const int *dist_fields, int *robot_to_task, 
     }
 
     int r;
-    #pragma omp parallel for schedule(runtime)
+    #pragma omp parallel for schedule(runtime) if (R * T > 1024)
     for (r = 0; r < R; ++r) {
         int rx = in->idle[r].x;
         int ry = in->idle[r].y;
@@ -272,7 +272,7 @@ int run_k3_auction(const Input *in, const int *dist_fields, int *robot_to_task, 
             int any_bid = 0;
 
             int r;
-            #pragma omp parallel for schedule(runtime) reduction(|:any_bid)
+            #pragma omp parallel for schedule(runtime) reduction(|:any_bid) if (R * T > 16384)
             for (r = 0; r < R; ++r) {
                 if (robot_to_task[r] != -1) {
                     bid_task[r] = -1;
